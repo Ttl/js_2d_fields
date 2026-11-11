@@ -89,8 +89,19 @@ function quantileAxis(vals, lo, hi, n, forced) {
     return Float64Array.from(out.sort((a, b) => a - b));
 }
 
-// Bucketed point-in-triangle locator over the mesh.
+// Bucketed point-in-triangle locator over the mesh, kept per mesh object (the nodes
+// and triangles of a mesh never change in place).
+const locatorCache = new WeakMap();
 function buildLocator(mesh) {
+    let loc = locatorCache.get(mesh);
+    if (!loc || loc.nTris !== mesh.nTris || loc.nodes !== mesh.nodes) {
+        loc = { nTris: mesh.nTris, nodes: mesh.nodes, value: makeLocator(mesh) };
+        locatorCache.set(mesh, loc);
+    }
+    return loc.value;
+}
+
+function makeLocator(mesh) {
     const { nodes, tris, nTris } = mesh;
     let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
     for (let i = 0; i < mesh.nNodes; i++) {
@@ -374,7 +385,40 @@ function staticFieldEvaluator(mesh, phi, domain, opts = {}) {
         return q;
     };
     const oneSided = !!opts.oneSidedEdges;
+    // The stencil of a component is linear in the potential: a list of terms, weight w
+    // times V at a point of triangle t (mirrored: the point is the image of one at
+    // x < 0, where an odd potential changes sign). It depends on the mesh and the
+    // geometry only, so the plot grid keeps it and applies it to every potential
+    // (resamplePlan). bad: a term fell outside the mesh, the component has no stencil.
+    const terms = { n: 0, bad: false, w: new Float64Array(16), x: new Float64Array(16), y: new Float64Array(16),
+        t: new Int32Array(16), mirrored: new Uint8Array(16) };
+    const emit = (w, qx, qy) => {
+        let mirrored = 0;
+        if (parity && qx < 0) { qx = -qx; mirrored = 1; }
+        let t = locate(qx + eps, qy + eps);
+        if (t < 0) t = locate(qx, qy);
+        if (t < 0) { terms.bad = true; return; }
+        const k = terms.n++;
+        terms.w[k] = w; terms.x[k] = qx; terms.y[k] = qy; terms.t[k] = t; terms.mirrored[k] = mirrored;
+    };
+    const termsValue = () => {
+        if (terms.bad) return NaN;
+        let v = 0;
+        for (let k = 0; k < terms.n; k++) {
+            const t = terms.t[k];
+            const val = evalPhiValue(phi, mesh, coeffOf(t), t, terms.x[k], terms.y[k]);
+            v += (terms.mirrored[k] && parity === 'odd' ? -terms.w[k] : terms.w[k]) * val;
+        }
+        return v;
+    };
+    // The stencils of Ex then Ey at a point: onTerms(component) is called with `terms`
+    // filled, or not at all for a component with no baseline.
     const evalE = (px, py, h, dxl, dxr, dyd, dyu) => {
+        let ex = NaN, ey = NaN;
+        stencilE(px, py, h, dxl, dxr, dyd, dyu, (c) => { if (c === 0) ex = termsValue(); else ey = termsValue(); });
+        return [ex, ey];
+    };
+    const stencilE = (px, py, h, dxl, dxr, dyd, dyu, onTerms) => {
         let bx = Math.max((dxl + dxr) / 2, 0.5 * h);
         let by = Math.max((dyd + dyu) / 2, 0.5 * h);
         if (!oneSided) {
@@ -435,17 +479,15 @@ function staticFieldEvaluator(mesh, phi, domain, opts = {}) {
         }
         // Mirror any sample that falls on the METAL side of the nearest face
         // (including when the center itself sits exactly on the face).
-        const sampleX = (qx) => {
+        const sampleX = (qx, w) => {
             if (!inside && mxPlane !== null && (qx - mxPlane) * mxSide > 0) {
-                return 2 * sampleV(mxPlane, py) - sampleV(2 * mxPlane - qx, py);
-            }
-            return sampleV(qx, py);
+                emit(2 * w, mxPlane, py); emit(-w, 2 * mxPlane - qx, py);
+            } else emit(w, qx, py);
         };
-        const sampleY = (qy) => {
+        const sampleY = (qy, w) => {
             if (!inside && myPlane !== null && (qy - myPlane) * mySide > 0) {
-                return 2 * sampleV(px, myPlane) - sampleV(px, 2 * myPlane - qy);
-            }
-            return sampleV(px, qy);
+                emit(2 * w, px, myPlane); emit(-w, px, 2 * myPlane - qy);
+            } else emit(w, px, qy);
         };
         // The normal E jumps at a dielectric interface, so the baseline must not blend
         // the two sides: an end in another dielectric is pulled back to the interface
@@ -461,21 +503,25 @@ function staticFieldEvaluator(mesh, phi, domain, opts = {}) {
                 lo = interfaceToward(at, p, lo, reg, !mirrored);
                 hi = interfaceToward(at, p, hi, reg, !mirrored);
             }
-            if (lo === p - b && hi === p + b) return -(sample(hi) - sample(lo)) / (2 * b);
-            if (hi - lo < 0.5 * pitch || !(hi - lo > 1e-6 * b)) return NaN;
+            terms.n = 0; terms.bad = false;
+            if (lo === p - b && hi === p + b) {
+                sample(hi, -1 / (2 * b)); sample(lo, 1 / (2 * b));
+                return true;
+            }
+            if (hi - lo < 0.5 * pitch || !(hi - lo > 1e-6 * b)) return false;
             const m = (lo + hi) / 2;
-            return -(sample(lo) * (2 * p - m - hi) / ((lo - m) * (lo - hi))
-                + sample(m) * (2 * p - lo - hi) / ((m - lo) * (m - hi))
-                + sample(hi) * (2 * p - lo - m) / ((hi - lo) * (hi - m)));
+            sample(lo, -(2 * p - m - hi) / ((lo - m) * (lo - hi)));
+            sample(m, -(2 * p - lo - hi) / ((m - lo) * (m - hi)));
+            sample(hi, -(2 * p - lo - m) / ((hi - lo) * (hi - m)));
+            return true;
         };
         const pitchX = Math.min(dxl, dxr), pitchY = Math.min(dyd, dyu);
-        const ex = bx > 0.5 * pitchX
-            ? derivative(sampleX, px, bx, q => regionAt(q, py), pitchX, mxPlane !== null, x0, x1) : NaN;
-        const ey = by > 0.5 * pitchY
-            ? derivative(sampleY, py, by, q => regionAt(px, q), pitchY, myPlane !== null, y0, y1) : NaN;
-        return [ex, ey];
+        if (bx > 0.5 * pitchX
+            && derivative(sampleX, px, bx, q => regionAt(q, py), pitchX, mxPlane !== null, x0, x1)) onTerms(0);
+        if (by > 0.5 * pitchY
+            && derivative(sampleY, py, by, q => regionAt(px, q), pitchY, myPlane !== null, y0, y1)) onTerms(1);
     };
-    return { locate, coeffOf, sampleV, sizeAt, regionOf, condRegion, regionAt, evalE, eps };
+    return { locate, coeffOf, sampleV, sizeAt, regionOf, condRegion, regionAt, evalE, stencilE, terms, eps };
 }
 
 // Resample a static solution onto a regular grid spanning `domain`.
@@ -483,15 +529,10 @@ function staticFieldEvaluator(mesh, phi, domain, opts = {}) {
 // [ny][nx] arrays (row index = y, matching plot.js / streamlines.js). Points
 // outside the mesh (inside conductors, below ground) are left at 0.
 export function resampleStatic(mesh, phi, domain, opts = {}) {
-    // Sample on the caller-supplied grid (normally the mesh-derived graded grid from
-    // buildGridFromMesh) when given, so the contour plot resolves thin conductors and
-    // the ground surface; otherwise a uniform grid spanning the domain.
-    const { x, y } = makeGrid(domain, opts);
+    const plan = resamplePlan(mesh, domain, opts);
+    const { x, y, tri, coeffOf } = plan;
     const nx = x.length, ny = y.length;
-    const parity = opts.parity || null;
-    const ev = staticFieldEvaluator(mesh, phi, { x_min: domain.x_min ?? x[0], x_max: domain.x_max ?? x[nx - 1],
-        y_min: domain.y_min ?? y[0], y_max: domain.y_max ?? y[ny - 1] }, opts);
-    const { locate, coeffOf, sizeAt, eps } = ev;
+    const odd = opts.parity === 'odd';
     // Sample only V (the P2 potential — continuous, and conductor interiors carry
     // their exact Dirichlet potential since they are meshed), then compute E = −∇V
     // by central differences. Evaluating ∇φ per P2 element instead (tried) leaves
@@ -501,20 +542,76 @@ export function resampleStatic(mesh, phi, domain, opts = {}) {
     const V = Array.from({ length: ny }, () => new Float64Array(nx));
     const Ex = Array.from({ length: ny }, () => new Float64Array(nx));
     const Ey = Array.from({ length: ny }, () => new Float64Array(nx));
-    // Local element size at each sample — sets the differencing baseline below.
-    const hT = Array.from({ length: ny }, () => new Float32Array(nx));
     for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
-            let qx = x[i], sV = 1;
-            if (parity && qx < 0) {
-                qx = -qx;
-                if (parity === 'odd') sV = -1;
+            const t = tri[j * nx + i];
+            if (t < 0) continue;
+            const v = evalPhiValue(phi, mesh, coeffOf(t), t, plan.half && x[i] < 0 ? -x[i] : x[i], y[j]);
+            V[j][i] = odd && x[i] < 0 ? -v : v;
+        }
+    }
+    const { start, w, tx, ty, tt, mirrored } = plan;
+    const E = [Ex, Ey];
+    for (let j = 1; j < ny - 1; j++) {
+        const dyd = y[j] - y[j - 1], dyu = y[j + 1] - y[j];
+        for (let i = 1; i < nx - 1; i++) {
+            const p = j * nx + i;
+            if (tri[p] < 0) continue;   // outside the mesh
+            for (let c = 0; c < 2; c++) {
+                const k0 = start[2 * p + c], k1 = start[2 * p + c + 1];
+                if (k1 > k0) {
+                    let v = 0;
+                    for (let k = k0; k < k1; k++) {
+                        const t = tt[k];
+                        v += (mirrored[k] && odd ? -w[k] : w[k]) * evalPhiValue(phi, mesh, coeffOf(t), t, tx[k], ty[k]);
+                    }
+                    E[c][j][i] = v;
+                } else if (c === 0) {
+                    const dxl = x[i] - x[i - 1], dxr = x[i + 1] - x[i];
+                    Ex[j][i] = gridDiff(V[j][i - 1], V[j][i], V[j][i + 1], dxl, dxr, tri[p - 1] >= 0, tri[p + 1] >= 0);
+                } else {
+                    Ey[j][i] = gridDiff(V[j - 1][i], V[j][i], V[j + 1][i], dyd, dyu, tri[p - nx] >= 0, tri[p + nx] >= 0);
+                }
             }
+        }
+    }
+    return { x, y, V, Ex, Ey };
+}
+
+// The part of resampleStatic that does not depend on the potential, kept per mesh for
+// the last few grids: the triangle of every grid point and the stencil terms of Ex and
+// Ey there (staticFieldEvaluator; a component with no terms takes the grid stencil).
+// The stencils follow the material regions, so a plan is reused only while those match.
+const planCache = new WeakMap();
+function resamplePlan(mesh, domain, opts) {
+    const { x, y } = makeGrid(domain, opts);
+    const nx = x.length, ny = y.length;
+    const half = !!opts.parity;
+    const { regionOf } = buildTriRegions(mesh);
+    const sameRegions = (r) => r === regionOf || (r.length === regionOf.length && r.every((v, k) => v === regionOf[k]));
+    const sameGrid = (a, b) => a === b || (a.length === b.length && a.every((v, k) => v === b[k]));
+    let list = planCache.get(mesh);
+    if (!list) planCache.set(mesh, list = []);
+    const bounds = [domain.x_min, domain.x_max, domain.y_min, domain.y_max];
+    const hit = list.find(q => q.half === half && q.rects === (opts.rects || null)
+        && q.bounds.every((v, k) => v === bounds[k]) && sameGrid(q.x, x) && sameGrid(q.y, y) && sameRegions(q.regionOf));
+    if (hit) return hit;
+
+    // The stencils only read the potential through the terms, so the evaluator gets none.
+    const ev = staticFieldEvaluator(mesh, null, { x_min: domain.x_min ?? x[0], x_max: domain.x_max ?? x[nx - 1],
+        y_min: domain.y_min ?? y[0], y_max: domain.y_max ?? y[ny - 1] }, { ...opts, parity: half ? 'even' : null });
+    const { locate, sizeAt, eps, terms } = ev;
+    const tri = new Int32Array(nx * ny).fill(-1);
+    // Local element size at each sample, sets the differencing baseline below.
+    const hT = new Float32Array(nx * ny);
+    for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) {
+            const qx = half && x[i] < 0 ? -x[i] : x[i];
             let t = locate(qx + eps, y[j] + eps);
             if (t < 0) t = locate(qx, y[j]);   // domain edge: fall back to the exact point
             if (t < 0) continue;
-            V[j][i] = sV * evalPhiValue(phi, mesh, coeffOf(t), t, qx, y[j]);
-            hT[j][i] = sizeAt(t, qx, y[j]);
+            tri[j * nx + i] = t;
+            hT[j * nx + i] = sizeAt(t, qx, y[j]);
         }
     }
     // E = −∇V by central differences over an ELEMENT-SIZE-AWARE baseline: half-width
@@ -537,20 +634,51 @@ export function resampleStatic(mesh, phi, domain, opts = {}) {
     // baseline below the local grid pitch (points ON a surface line, or inside a
     // conductor next to its face) does it fall back to the plain non-uniform grid
     // stencil. Boundary rows/columns stay 0.
-    for (let j = 1; j < ny - 1; j++) {
-        const dyd = y[j] - y[j - 1], dyu = y[j + 1] - y[j];
-        for (let i = 1; i < nx - 1; i++) {
-            const h = hT[j][i];
-            if (!h) continue;   // outside the mesh
-            const dxl = x[i] - x[i - 1], dxr = x[i + 1] - x[i];
-            const [ex, ey] = ev.evalE(x[i], y[j], h, dxl, dxr, dyd, dyu);
-            Ex[j][i] = isFinite(ex) ? ex
-                : gridDiff(V[j][i - 1], V[j][i], V[j][i + 1], dxl, dxr, hT[j][i - 1] > 0, hT[j][i + 1] > 0);
-            Ey[j][i] = isFinite(ey) ? ey
-                : gridDiff(V[j - 1][i], V[j][i], V[j + 1][i], dyd, dyu, hT[j - 1][i] > 0, hT[j + 1][i] > 0);
+    const start = new Int32Array(2 * nx * ny + 1);
+    let cap = 4 * nx * ny, n = 0;
+    let w = new Float64Array(cap), tx = new Float64Array(cap), ty = new Float64Array(cap);
+    let tt = new Int32Array(cap), mirrored = new Uint8Array(cap);
+    const grow = (a) => { const b = new a.constructor(cap); b.set(a); return b; };
+    let slot = 0;
+    const keep = (c) => {
+        if (terms.bad) return;
+        if (n + terms.n > cap) {
+            cap *= 2;
+            w = grow(w); tx = grow(tx); ty = grow(ty); tt = grow(tt); mirrored = grow(mirrored);
+        }
+        // The terms of slot + c: the slots before it that got none end here too.
+        for (let k = 0; k < terms.n; k++, n++) {
+            w[n] = terms.w[k]; tx[n] = terms.x[k]; ty[n] = terms.y[k]; tt[n] = terms.t[k]; mirrored[n] = terms.mirrored[k];
+        }
+        filled[c] = 1;
+    };
+    const filled = new Uint8Array(2);
+    for (let j = 0; j < ny; j++) {
+        const inner = j >= 1 && j < ny - 1;
+        const dyd = inner ? y[j] - y[j - 1] : 0, dyu = inner ? y[j + 1] - y[j] : 0;
+        for (let i = 0; i < nx; i++) {
+            slot = 2 * (j * nx + i);
+            start[slot] = n;
+            filled[0] = filled[1] = 0;
+            const h = hT[j * nx + i];
+            const stencil = inner && i >= 1 && i < nx - 1 && h > 0;
+            // Ex is kept before Ey is built: start[slot + 1] is read off in between.
+            if (stencil) {
+                ev.stencilE(x[i], y[j], h, x[i] - x[i - 1], x[i + 1] - x[i], dyd, dyu, (c) => {
+                    if (c === 1) start[slot + 1] = n;
+                    keep(c);
+                });
+            }
+            if (!filled[1]) start[slot + 1] = n;
         }
     }
-    return { x, y, V, Ex, Ey };
+    start[2 * nx * ny] = n;
+    const plan = { x, y, half, rects: opts.rects || null, bounds, regionOf, tri, coeffOf: ev.coeffOf, start,
+        w: w.subarray(0, n), tx: tx.subarray(0, n), ty: ty.subarray(0, n), tt: tt.subarray(0, n),
+        mirrored: mirrored.subarray(0, n) };
+    list.unshift(plan);
+    if (list.length > 3) list.pop();
+    return plan;
 }
 
 // -grad of the P2 potential phi in triangle t at (x, y).
