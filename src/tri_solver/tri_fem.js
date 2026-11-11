@@ -1645,6 +1645,9 @@ function localEdgeOf(tris, u, a, b) {
 // the longest in a metric of the caller's: anisotropic refinement. The angle bound
 // then holds in that metric, not in the plane.
 // opts.smooth === false: no smoothing or edge swaps, which would undo it.
+// opts.out (with smooth === false): receives parent, the triangle each new triangle
+// came from, and split, 1 for the children of a bisected triangle. An unsplit triangle
+// keeps its vertex order.
 export function refineTriMesh(mesh, marked, opts = {}) {
     const { nodes, tris, edges, triEdges, triSigns, nNodes, nTris, nEdges } = mesh;
 
@@ -1725,7 +1728,11 @@ export function refineTriMesh(mesh, marked, opts = {}) {
     const triBuf = new Int32Array(12*nTris);
     let nTriBuf = 0;
     const pushTri = (a, b, c) => { triBuf[nTriBuf++] = a; triBuf[nTriBuf++] = b; triBuf[nTriBuf++] = c; };
+    const track = !smooth && opts.out ? opts.out : null;
+    const parentBuf = track ? new Int32Array(4*nTris) : null;
+    const splitBuf = track ? new Uint8Array(4*nTris) : null;
     for (let t = 0; t < nTris; t++) {
+        const firstChild = nTriBuf / 3;
         const v0 = tris[3*t], v1 = tris[3*t+1], v2 = tris[3*t+2];
         const e0 = triEdges[3*t], e1 = triEdges[3*t+1], e2 = triEdges[3*t+2];
         const m0 = edgeMidNode[e0], m1 = edgeMidNode[e1], m2 = edgeMidNode[e2];
@@ -1767,9 +1774,13 @@ export function refineTriMesh(mesh, marked, opts = {}) {
         } else {
             pushTri(v0, v1, v2);
         }
+        if (track) {
+            for (let c = firstChild; c < nTriBuf / 3; c++) { parentBuf[c] = t; splitBuf[c] = nBisected ? 1 : 0; }
+        }
     }
 
     const nNewTris = nTriBuf / 3;
+    if (track) { track.parent = parentBuf.subarray(0, nNewTris); track.split = splitBuf.subarray(0, nNewTris); }
     const newTriArr = triBuf.slice(0, nTriBuf);
 
     // Ensure CCW winding
@@ -1819,7 +1830,7 @@ export function refineTriMesh(mesh, marked, opts = {}) {
     const onXLine = (x, y) => onLine(xLines, x, y);
     // Domain bounds
     let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-    for (let n = 0; n < newNodeCount; n++) {
+    for (let n = 0; smooth && n < newNodeCount; n++) {
         xMin = Math.min(xMin, newNodes[2*n]); xMax = Math.max(xMax, newNodes[2*n]);
         yMin = Math.min(yMin, newNodes[2*n+1]); yMax = Math.max(yMax, newNodes[2*n+1]);
     }
@@ -1883,8 +1894,8 @@ export function refineTriMesh(mesh, marked, opts = {}) {
     // The segments each existing node sits on (null for none). Computed once and reused
     // by the smoother's eligibility test and the edge-swap guard. Only the smoother's
     // candidate positions (which are not nodes yet) have to go back through segmentAt.
-    const nodeSegs = new Array(newNodeCount).fill(null);
-    if (segData.length) {
+    const nodeSegs = new Array(smooth ? newNodeCount : 0).fill(null);
+    if (smooth && segData.length) {
         for (let n = 0; n < newNodeCount; n++) {
             const px = newNodes[2*n], py = newNodes[2*n+1];
             for (let si = segmentAt(px, py); si >= 0; si = segmentAt(px, py, si + 1)) {
@@ -1896,8 +1907,8 @@ export function refineTriMesh(mesh, marked, opts = {}) {
     const pointOnAnySegment = (px, py) => segmentAt(px, py) >= 0;
 
     // Classify ALL vertices: 0=pinned, 1=free, 2=along-Y, 3=along-X
-    const canMove = new Uint8Array(newNodeCount);
-    for (let n = 0; n < newNodeCount; n++) {
+    const canMove = new Uint8Array(smooth ? newNodeCount : 0);
+    for (let n = 0; smooth && n < newNodeCount; n++) {
         const mx = newNodes[2*n], my = newNodes[2*n+1];
         if (onSegment(n)) { canMove[n] = 0; continue; }
         let onX = 0, onY = 0;
@@ -1911,11 +1922,12 @@ export function refineTriMesh(mesh, marked, opts = {}) {
         else canMove[n] = 1;
     }
     // Vertex-to-triangle adjacency (CSR: triangles of n are vtList[vtStart[n]..vtStart[n+1]))
-    let { start: vtStart, vt: vtList } = vertexTris(newTriArr, nNewTris, newNodeCount);
+    let { start: vtStart, vt: vtList } = smooth ? vertexTris(newTriArr, nNewTris, newNodeCount)
+        : { start: null, vt: null };
     // Triangle quality cache, recomputed for triangles flagged stale: a swap or a
     // moved vertex flags them.
-    const qTri = new Float64Array(nNewTris);
-    const qStale = new Uint8Array(nNewTris).fill(1);
+    const qTri = new Float64Array(smooth ? nNewTris : 0);
+    const qStale = new Uint8Array(smooth ? nNewTris : 0).fill(1);
     function refreshQ() {
         for (let t = 0; t < nNewTris; t++) {
             if (qStale[t]) { qTri[t] = triQuality(t); qStale[t] = 0; }
@@ -2044,8 +2056,8 @@ export function refineTriMesh(mesh, marked, opts = {}) {
 
     // Neighbour table (triangle across each local edge, -1 on the boundary), kept
     // current through the swaps below.
-    const nbr = new Int32Array(3*nNewTris);
-    for (let t = 0; t < nNewTris; t++) {
+    const nbr = new Int32Array(smooth ? 3*nNewTris : 0);
+    for (let t = 0; smooth && t < nNewTris; t++) {
         for (let le = 0; le < 3; le++) nbr[3*t+le] = neighbourAcross(newTriArr, vtStart, vtList, t, le);
     }
     const nbrOf = (t, a, b) => nbr[3*t + localEdgeOf(newTriArr, t, a, b)];
@@ -2217,13 +2229,22 @@ export function refineTriMesh(mesh, marked, opts = {}) {
     const newTriEdges = new Int32Array(3*nNewTris);
     const newTriSigns = new Int8Array(3*nNewTris);
     let nNewEdges = 0;
+    // Without the neighbour table (no smoothing) an edge is found in the list of the
+    // edges numbered so far at its lower node, which gives the same numbering.
+    const edgeHead = smooth ? null : new Int32Array(newNodeCount).fill(-1);
+    const edgeNext = smooth ? null : new Int32Array(3*nNewTris);
     for (let t = 0; t < nNewTris; t++) {
         for (let le = 0; le < 3; le++) {
             const na = newTriArr[3*t+le], nb = newTriArr[3*t + (le === 2 ? 0 : le + 1)];
             const n0 = Math.min(na,nb), n1 = Math.max(na,nb);
-            const u = nbr[3*t+le];
             let eIdx = -1;
-            if (u >= 0 && u < t) eIdx = newTriEdges[3*u + localEdgeOf(newTriArr, u, na, nb)];
+            if (smooth) {
+                const u = nbr[3*t+le];
+                if (u >= 0 && u < t) eIdx = newTriEdges[3*u + localEdgeOf(newTriArr, u, na, nb)];
+            } else {
+                for (eIdx = edgeHead[n0]; eIdx >= 0 && edgeBuf[2*eIdx+1] !== n1; eIdx = edgeNext[eIdx]);
+                if (eIdx < 0) { edgeNext[nNewEdges] = edgeHead[n0]; edgeHead[n0] = nNewEdges; }
+            }
             if (eIdx < 0) {
                 eIdx = nNewEdges++;
                 edgeBuf[2*eIdx] = n0; edgeBuf[2*eIdx+1] = n1;

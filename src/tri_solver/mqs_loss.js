@@ -185,7 +185,9 @@ export function refineSkinBand(mesh, condRect, delta, passes, band = 3, targetH 
                 trunc = { reason: 'maxTris', maxTris, nTris: mesh.nTris, nMarked: r.nMarked };
                 break;
             }
-            mesh = refineTriMesh(mesh, r.marked, { longest: r.longest, smooth: false });
+            const out = {};
+            mesh = refineTriMesh(mesh, r.marked, { longest: r.longest, smooth: false, out });
+            metric.refined(r, out);
             continue;
         }
         const marked = new Uint8Array(mesh.nTris);
@@ -309,9 +311,18 @@ export function refineSkinBand(mesh, condRect, delta, passes, band = 3, targetH 
             const g = Math.hypot(gx, gy);
             return g > h ? [gx / g, gy / g] : null;
         };
-        return { pass(m) {
+        // Bisection without smoothing keeps the nodes and every unsplit triangle, so a
+        // pass only evaluates the children of the triangles the last one split: the
+        // rest carry their result over, and the vertex distances are kept.
+        let nodeDist = new Float64Array(0), prev = null;
+        return { refined(r, out) { prev = { marked: r.marked, longest: r.longest, parent: out.parent, split: out.split }; },
+        pass(m) {
             const { nodes, tris, nTris } = m;
-            const nodeDist = new Float64Array(m.nNodes).fill(NaN);
+            if (nodeDist.length < m.nNodes) {
+                const grown = new Float64Array(Math.max(m.nNodes, 2 * nodeDist.length)).fill(NaN);
+                grown.set(nodeDist);
+                nodeDist = grown;
+            }
             const vertDist = (v) => {
                 let d = nodeDist[v];
                 if (d !== d) d = nodeDist[v] = surfDist(nodes[2*v], nodes[2*v+1]);
@@ -322,6 +333,12 @@ export function refineSkinBand(mesh, condRect, delta, passes, band = 3, targetH 
             let nMarked = 0;
             const P = new Float64Array(6), L2 = new Float64Array(3);
             for (let t = 0; t < nTris; t++) {
+                if (prev && !prev.split[t]) {
+                    const u = prev.parent[t];
+                    longest[t] = prev.longest[u];
+                    if (prev.marked[u]) { marked[t] = 1; nMarked++; }
+                    continue;
+                }
                 for (let k = 0; k < 3; k++) { const v = tris[3*t+k]; P[2*k] = nodes[2*v]; P[2*k+1] = nodes[2*v+1]; }
                 const bx0 = Math.min(P[0], P[2], P[4]), bx1 = Math.max(P[0], P[2], P[4]);
                 const by0 = Math.min(P[1], P[3], P[5]), by1 = Math.max(P[1], P[3], P[5]);

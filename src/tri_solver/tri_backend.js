@@ -3307,21 +3307,28 @@ export class TriBackend {
                     const plotBand = this.opts.mqsPlotBand ?? 5;
                     const plotSlope = this.opts.mqsPlotDepthSlope ?? 0.3;
                     const plotDelta = this.opts.mqsPlotBandDelta ?? 0.7;
-                    let pm = mesh;
-                    const sigCap = mesh.nTris + mqsMaxTris;
-                    for (const { k, rects } of sigBands) {
-                        pm = refineSkinBand(pm, { rects, symX }, k * mqsDelta, bandPasses, plotBand,
-                            plotDelta * k * mqsDelta, sigCap, null, plotSlope, bandAniso);
-                    }
-                    // The ground band is graded coarser away from the signal; past the
-                    // fine zone the drawn skin layer follows the coarse elements and
-                    // changes shape from one frequency to the next, so the plot widens it.
-                    const plotGrading = gndGrading && { ...gndGrading,
-                        Dfine: r => gndGrading.Dfine(r) * (this.opts.mqsPlotGndFine ?? 4) };
-                    const gndCap = pm.nTris + gndBudget;
-                    for (const { k, rects } of gndBands) {
-                        pm = refineSkinBand(pm, { rects, symX }, k * mqsDelta, bandPasses, plotBand,
-                            plotDelta * k * mqsDelta, gndCap, plotGrading, plotSlope, bandAniso);
+                    // Like the loss mesh, the plot mesh depends on the geometry and the
+                    // skin depth only: one build serves every mode at this frequency.
+                    const pc = this._plotSkinCache;
+                    let pm = pc && pc.base === mesh && pc.delta === mqsDelta ? pc.mesh : null;
+                    if (!pm) {
+                        pm = mesh;
+                        const sigCap = mesh.nTris + mqsMaxTris;
+                        for (const { k, rects } of sigBands) {
+                            pm = refineSkinBand(pm, { rects, symX }, k * mqsDelta, bandPasses, plotBand,
+                                plotDelta * k * mqsDelta, sigCap, null, plotSlope, bandAniso);
+                        }
+                        // The ground band is graded coarser away from the signal; past the
+                        // fine zone the drawn skin layer follows the coarse elements and
+                        // changes shape from one frequency to the next, so the plot widens it.
+                        const plotGrading = gndGrading && { ...gndGrading,
+                            Dfine: r => gndGrading.Dfine(r) * (this.opts.mqsPlotGndFine ?? 4) };
+                        const gndCap = pm.nTris + gndBudget;
+                        for (const { k, rects } of gndBands) {
+                            pm = refineSkinBand(pm, { rects, symX }, k * mqsDelta, bandPasses, plotBand,
+                                plotDelta * k * mqsDelta, gndCap, plotGrading, plotSlope, bandAniso);
+                        }
+                        this._plotSkinCache = { base: mesh, delta: mqsDelta, mesh: pm };
                     }
                     const o = mqsOptsWith({ oddSymmetry: lossOpts.oddSymmetry, diffPair: lossOpts.diffPair, cache: {} });
                     if (lossOpts.modeCurrents) o.modeCurrents = lossOpts.modeCurrents;
