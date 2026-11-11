@@ -4212,6 +4212,17 @@ export class FieldSolver2D {
     // backend) and the surface current per ampere, left on the solver for getPlotFields.
     // The solve at the plot frequency (plot_freq_target) kept its results, so only
     // another frequency solves anything.
+    // Whether the plotted currents wait for their own solve (defer_plot_currents, set
+    // before the solve: the full-wave current plot is solved on its own skin mesh).
+    plotCurrentsPending() {
+        return !!(this.mesh_backend === 'triangular' && this._triBackend && this._triBackend.plotCurrentsPending());
+    }
+
+    // Solve the deferred current plots, false when there was nothing to solve.
+    refinePlotCurrents() {
+        return this.plotCurrentsPending() && this._triBackend.refinePlotCurrents();
+    }
+
     async plotFieldsAt(f, cachedResults) {
         if (this.mesh_backend === 'triangular') {
             const tri = await this._ensureTriBackend();

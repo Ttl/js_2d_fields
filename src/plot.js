@@ -1128,6 +1128,11 @@ function viewAvailable(view, solver) {
     return false;
 }
 
+// Whether the selected view draws the conductor currents.
+function currentViewWanted() {
+    return wantedView === "current" || wantedView === "density";
+}
+
 // Whether the plot fields `fields` (the worker's field payload) hold what the selected
 // view draws. A live update without it would switch the plot to the geometry view.
 function fieldsHaveWantedView(fields) {
@@ -2182,6 +2187,6 @@ function unfreeze() {
 }
 function isFrozen() { return frozenResultsData !== null; }
 
-export { darkAxis, darkBackground, draw, fieldsHaveWantedView, drawResultsPlot, drawSParamPlot, drawParameterSweepPlot, setGlobals, setCurrentView, getScaleRange, setScaleRange, getActualDataRange,
+export { darkAxis, darkBackground, draw, fieldsHaveWantedView, currentViewWanted, drawResultsPlot, drawSParamPlot, drawParameterSweepPlot, setGlobals, setCurrentView, getScaleRange, setScaleRange, getActualDataRange,
     freeze, unfreeze, isFrozen, conductorFillShapes, dielectricFillShapes, computeGeometryView, displayTop, plotShiftMM, shiftPlotX,
     centroidHoverTrace, triMeanE, updateTriImage };

@@ -3397,7 +3397,13 @@ export class TriBackend {
                 }
                 L_internal = Math.max(0, mqs.L_loop - pc.Lpec + mqs.L_wall);
                 st.mqsSurface = { f, L: mqs.L_surface };
-                if (keepField) slot.mqs = { field: plotField(mqsOpts) || mqsOpts.fieldOut, cr: crM };
+                // solver.defer_plot_currents leaves the plot solve for refinePlotCurrents:
+                // until then the plot shows the current of the loss mesh.
+                if (keepField) {
+                    const defer = !!s.defer_plot_currents;
+                    slot.mqs = { field: (!defer && plotField(mqsOpts)) || mqsOpts.fieldOut, cr: crM,
+                        refine: defer ? () => plotField(mqsOpts) : null };
+                }
                 dispersionInsert(rc, f, R_total);
                 dispersionInsert(lc, f, L_internal);
             }
@@ -3723,17 +3729,63 @@ export class TriBackend {
         s.fieldMesh = modes.map(m => m.mesh || null);
         // Surface current from the MQS solve at f where it ran, else the perfect-conductor
         // limit of the static solve.
-        const cur = this._plotCurrents(f, slots);
-        s.currentJ = cur ? cur.J : null;
-        s.currentMesh = cur ? cur.mesh : null;
-        s.surfaceK = modes.map((m, i) => (cur && cur.K[i]) || m.K);
-        s.surfaceKSource = modes.map((m, i) => (cur && cur.K[i]) ? 'mqs' : 'pec');
-        s.idealGrounds = cur ? cur.ideal : null;
+        if (!s.defer_plot_currents) this._refineSlotCurrents(slots);
+        this._pecK = modes.map(m => m.K);
+        this._writePlotCurrents(f, slots);
         s.fieldFreq = f;
         s.fieldKind = modes.every(m => m.fullwave) ? 'fullwave' : 'static';
         s.triMesh = { nodes: this.mesh.nodes, tris: this.mesh.tris, nTris: this.mesh.nTris };
         s.solution_valid = true;
         s.mesh_generated = true;
+    }
+
+    // Current plot data of the slots onto the solver.
+    _writePlotCurrents(f, slots) {
+        const s = this.solver;
+        const cur = this._plotCurrents(f, slots);
+        s.currentJ = cur ? cur.J : null;
+        s.currentMesh = cur ? cur.mesh : null;
+        s.surfaceK = this._pecK.map((K, i) => (cur && cur.K[i]) || K);
+        s.surfaceKSource = this._pecK.map((K, i) => (cur && cur.K[i]) ? 'mqs' : 'pec');
+        s.idealGrounds = cur ? cur.ideal : null;
+    }
+
+    // Run the deferred current plot solves of the slots (solver.defer_plot_currents).
+    // Returns whether any slot got a new field. A failed solve keeps the loss mesh one.
+    _refineSlotCurrents(slots) {
+        let changed = false;
+        const prevWarnings = this._modeWarnings;
+        this._modeWarnings = [];
+        try {
+            for (const sl of slots) {
+                const c = sl && sl.mqs;
+                if (!c || !c.refine) continue;
+                const field = c.refine();
+                c.refine = null;
+                if (field) { c.field = field; changed = true; }
+            }
+        } finally {
+            this._modeWarnings = prevWarnings;
+        }
+        return changed;
+    }
+
+    // Whether the plotted currents still wait for their own solve.
+    plotCurrentsPending() {
+        const c = this._plotCache, s = this.solver;
+        return !!(c && c.mesh === this.mesh && c.f === s.fieldFreq
+            && Object.values(c.modes).some(sl => sl.mqs && sl.mqs.refine));
+    }
+
+    // Solve the deferred current plots of the fields on the solver and write them onto
+    // it. Returns false when there was nothing to solve.
+    refinePlotCurrents() {
+        if (!this.plotCurrentsPending()) return false;
+        const f = this._plotCache.f;
+        const slots = this.modeNames.map(mode => this._plotCache.modes[mode] || null);
+        if (!this._refineSlotCurrents(slots)) return false;
+        this._writePlotCurrents(f, slots.map(sl => sl || {}));
+        return true;
     }
 
     // x of the half-domain symmetry plane, null on a full domain.

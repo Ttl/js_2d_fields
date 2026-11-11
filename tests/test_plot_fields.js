@@ -16,6 +16,8 @@
 //     shield's block never picks up the centre conductor inside its bounding box
 //   - the solve at the plot frequency keeps its fields: plotting there solves nothing and
 //     matches a fresh solve, on both backends
+//   - a deferred full-wave current plot (defer_plot_currents) shows the loss mesh current
+//     until refinePlotCurrents, then the plot a solve without the option gives
 //   - a full-wave plot above the solve range is plotted at its top, a quasi-static one
 //     at the frequency asked for
 //
@@ -358,6 +360,25 @@ gnd   ellipse  x=0  y=0  rx=a+t_sh  ry=b+t_sh  rx_in=a  ry_in=b  n=128
     check('tri cached plot fields match a fresh solve', a.surfaceK[0].K.length === b.surfaceK[0].K.length && dK < 1e-9 && dE < 1e-6,
         `K ${dK.toExponential(1)}, Ex ${dE.toExponential(1)}`);
     check('tri cached plot: full-wave field at the plot frequency', a.fieldKind === 'fullwave' && a.fieldFreq === f, `${a.fieldKind} ${a.fieldFreq}`);
+    // Deferred current plot: the loss mesh current until refinePlotCurrents, then the
+    // plot of a solve that did not defer.
+    const d = new MicrostripSolver({ ...MS, freq: f, mesh_backend: 'triangular' });
+    d.plot_freq_target = f;
+    d.defer_plot_currents = true;
+    const dCached = await quiet(() => d.solve_adaptive({ max_nodes: 20000 }));
+    await quiet(() => d.plotFieldsAt(f, dCached));
+    const first = d.getPlotFields();
+    const onTrace = (x, y) => y > MS.substrate_height - 1e-6 && Math.abs(x) < MS.trace_width;
+    const I0 = current(first.surfaceK[0], onTrace);
+    check('deferred current plot: loss mesh current first', d.plotCurrentsPending() && first.surfaceKSource[0] === 'mqs'
+        && Math.abs(I0 - 1) < 0.02 && first.currentMesh[0].nTris < a.currentMesh[0].nTris,
+        `pending ${d.plotCurrentsPending()}, I ${I0.toFixed(4)}, ${first.currentMesh[0].nTris} tris`);
+    const refined = await quiet(() => d.refinePlotCurrents());
+    const c = d.getPlotFields();
+    const dKd = c.surfaceK[0].K.length === a.surfaceK[0].K.length ? maxRel(c.surfaceK[0].K, a.surfaceK[0].K) : Infinity;
+    check('deferred current plot: matches the plot solved with the fields', refined === true && !d.plotCurrentsPending()
+        && c.currentMesh[0].nTris === a.currentMesh[0].nTris && dKd < 1e-9 && d.refinePlotCurrents() === false,
+        `K ${dKd.toExponential(1)}, ${c.currentMesh[0].nTris} tris`);
 }
 {
     const f = 5e9;

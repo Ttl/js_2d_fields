@@ -23,6 +23,18 @@ console.log('clicked solve, waiting for results...');
 try {
     await page.waitForFunction(() => document.getElementById('btn_solve')?.textContent === 'Solve', null, { timeout: 150000 });
 } catch {}
+// The current plot is solved after the results are out, with the button back on Solve,
+// and reported on the status line only.
+const statusOf = () => page.$eval('#progress_text', el => el.textContent);
+const resultsFirst = /^Done in .* solving current density plot/.test(await statusOf())
+    && /RESULTS:/.test(await page.$eval('#console_out', el => el.textContent));
+let currentsOk = false;
+try {
+    await page.waitForFunction(() => !/current density/.test(document.getElementById('progress_text').textContent), null, { timeout: 60000 });
+    currentsOk = resultsFirst && /^Done in \S+$/.test(await statusOf())
+        && !/current density/i.test(await page.$eval('#console_out', el => el.textContent));
+} catch {}
+console.log('current density plot solved after the results:', currentsOk);
 await page.waitForTimeout(1000);
 
 const hasPlot = await page.$$eval('.js-plotly-plot, .plotly', els => els.length);
@@ -146,5 +158,5 @@ const encLocked = await enclosureState();
 const lockOk = encOn.shown && encOn.shrinkDisabled && !encLocked.shown && !encLocked.shrinkDisabled;
 console.log('enclosure lock hides its options:', lockOk, encOn, encLocked);
 
-await finish(browser, errors.length === 0 && solved && hasPlot >= 2 && stopOk && dcOk && spreadOk && linkOk
+await finish(browser, errors.length === 0 && solved && currentsOk && hasPlot >= 2 && stopOk && dcOk && spreadOk && linkOk
     && thickOk && lockOk);

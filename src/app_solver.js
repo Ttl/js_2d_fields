@@ -1,7 +1,7 @@
 import { Complex } from './complex.js';
 import { usableSweepPoints } from './sparameters.js';
 import { exportSnP, downloadFile } from './snp_export.js';
-import { darkAxis, darkBackground, draw, fieldsHaveWantedView, drawResultsPlot, drawSParamPlot, drawParameterSweepPlot, setGlobals, getScaleRange, setScaleRange, getActualDataRange,
+import { darkAxis, darkBackground, draw, fieldsHaveWantedView, currentViewWanted, drawResultsPlot, drawSParamPlot, drawParameterSweepPlot, setGlobals, getScaleRange, setScaleRange, getActualDataRange,
     freeze, unfreeze, isFrozen, conductorFillShapes, dielectricFillShapes, computeGeometryView, displayTop, plotShiftMM, shiftPlotX,
     centroidHoverTrace, triMeanE, updateTriImage } from './plot.js';
 import { initCustomGeometryEditor, activateCustomGeometry, validateCustomGeometry, getCustomGeometryText, setCustomGeometryText,
@@ -1058,6 +1058,39 @@ async function updatePlotFields(afterSolve = false) {
     }
 }
 
+// The current plot of a full-wave solve has its own solve on a deeper skin mesh. It
+// runs after the solve has reported its results, until then the plot shows the current
+// of the loss solve. A new solve stops a job that has not started yet. Reported on the
+// status line only: a log line would replace the result summary of the collapsed log.
+//
+// An open current view is not redrawn with the loss solve's current when the solve
+// ends (redrawPending): it keeps the plot on screen and updates once, here.
+let plotCurrentsJob = null;
+async function solvePlotCurrents(job, target, redrawPending = false) {
+    const ptext = document.getElementById('progress_text');
+    const doneText = ptext ? ptext.textContent : '';
+    const busyText = `${doneText} · solving current density plot…`;
+    if (ptext) ptext.textContent = busyText;
+    const pending = workerJob('plotCurrents', { job });
+    const id = _workerJobId;
+    plotCurrentsJob = id;
+    try {
+        const { fields } = await pending;
+        const current = target === solver && target === plotFieldsSolver;
+        if (fields && current && solver.fieldFreq === fields.fieldFreq) {
+            Object.assign(solver, fields);
+            draw();
+        } else if (redrawPending && current) {
+            draw();
+        }
+    } catch (e) {
+        console.error('Current density plot failed:', e);
+    } finally {
+        if (plotCurrentsJob === id) plotCurrentsJob = null;
+        if (ptext && ptext.textContent === busyText) ptext.textContent = doneText;
+    }
+}
+
 // Everything a simulate job depends on except the plot frequency. A Solve with the same
 // key as the kept solve only needs new plot fields.
 function solveInputKey() {
@@ -1727,6 +1760,7 @@ async function runSimulation() {
     isSimulating = true;
     // A simulate job replaces the worker's kept solve.
     plotFieldsSolver = null; plotFieldsJob = null;
+    if (_worker && plotCurrentsJob !== null) _worker.postMessage({ type: 'stop', job: plotCurrentsJob });
     updateResultNotices();
     displayedProgress = 0;
     pbar.style.width = '0%';
@@ -1746,6 +1780,9 @@ async function runSimulation() {
     // How the run ended, so the finally block can report it honestly instead of
     // announcing "Done" over a failure or a cancellation.
     let outcome = 'error';
+    // The job whose current plot is still to be solved, and whether the field plot
+    // waits for it.
+    let currentsJob = null, redrawPending = false;
 
     try {
         // The whole solve pipeline (mesh refinement, causal recompute, interpolating or
@@ -1817,6 +1854,7 @@ async function runSimulation() {
                 plotFieldsJob = simJobId;
                 plotFieldsMaxFreq = Math.max(...frequencies);
                 plotFieldsSolveKey = solvedKey;
+                if (out.currentsPending) currentsJob = simJobId;
             } else {
                 releasePlotFields(simJobId);
             }
@@ -1832,7 +1870,9 @@ async function runSimulation() {
         frequencySweepResults = reviveSweep(out.sweepResults);
         const results = reviveResult(out.meshResult);
 
-        draw();
+        // A current view that waits for its new plot is drawn once, when that arrives.
+        redrawPending = currentsJob !== null && currentViewWanted();
+        if (!redrawPending) draw();
         drawResultsPlot();
         drawSParamPlot();
 
@@ -1949,6 +1989,14 @@ async function runSimulation() {
         heartbeatStop(outcome === 'done' ? `Done in ${elapsed}`
                     : outcome === 'stopped' ? `Stopped after ${elapsed}` : '');
         isSimulating = false;
+        // The current plot of the solved fields, unless the Plot Frequency was edited
+        // during the run: the plot update below then solves it at the new frequency.
+        if (outcome === 'done' && currentsJob !== null && solver === plotFieldsSolver
+            && keptPlotFrequency().f === solver.fieldFreq) {
+            solvePlotCurrents(currentsJob, solver, redrawPending);
+        } else if (redrawPending) {
+            draw();
+        }
         // A Plot Frequency edited during the run.
         updatePlotFields(true);
     }

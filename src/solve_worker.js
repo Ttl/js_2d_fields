@@ -188,6 +188,9 @@ async function jobSimulate({ params, frequencies, opts }) {
     const solver = makeSolver(params);
     const p = params;
     validateParams(p);
+    // The full-wave current plot has its own solve, run after the results are out
+    // (jobPlotCurrents).
+    solver.defer_plot_currents = true;
 
     let sweepResults = [];
     const maxFreq = Math.max(...frequencies);
@@ -372,6 +375,7 @@ async function jobSimulate({ params, frequencies, opts }) {
         // rebuilt from the interpolant, not from a full solve).
         meshResult: stripResult(results),
         fields: plotted ? fieldPayload(solver) : fieldsAtMax,
+        currentsPending: plotted && solver.plotCurrentsPending(),
         sweepWarnings,
     };
 }
@@ -396,8 +400,20 @@ async function jobModes({ params, freq, nev, refineOpts }) {
 
 async function jobPlotFields({ freq }) {
     if (!simSolver) return { fields: null };
+    simSolver.defer_plot_currents = false;
     await plotFields(simSolver, simCached, freq, simFMin);
     return { fields: fieldPayload(simSolver) };
+}
+
+// The current plot solve a simulate job left for later: the current fields of that
+// job's plot, null when there is nothing to solve (the job was replaced or released,
+// the plot moved to another frequency) or the job was stopped before it started.
+function jobPlotCurrents({ job }) {
+    if (!simSolver || job !== simJob || stopRequested) return { fields: null };
+    if (!simSolver.refinePlotCurrents()) return { fields: null };
+    const f = fieldPayload(simSolver);
+    return { fields: { surfaceK: f.surfaceK, currentJ: f.currentJ, currentMesh: f.currentMesh,
+        surfaceKSource: f.surfaceKSource, idealGrounds: f.idealGrounds, fieldFreq: f.fieldFreq } };
 }
 
 function jobPlotRelease({ job }) {
@@ -574,6 +590,7 @@ const JOBS = {
     modeField: jobModeField,
     paramSweep: jobParamSweep,
     plotFields: jobPlotFields,
+    plotCurrents: jobPlotCurrents,
     plotRelease: jobPlotRelease,
     eyeChannel: jobEyeChannel,
 };
