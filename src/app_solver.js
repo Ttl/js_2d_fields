@@ -1429,7 +1429,11 @@ function renderModesTable() {
         return;
     }
     const STATUS_LABEL = { propagating: 'PROP', near_cutoff: 'evan?', evanescent: 'evan', spurious: 'spurious', nullspace: 'null' };
-    let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th><th>overlap</th></tr></thead><tbody>';
+    // Symmetry-plane wall of a half-domain solve: magnetic (even) or electric (odd).
+    const hasParity = modesResult.modes.some(m => m.parity);
+    let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th><th>overlap</th>'
+        + (hasParity ? '<th title="Wall on the symmetry plane: magnetic (even) or electric (odd)">sym</th>' : '')
+        + '</tr></thead><tbody>';
     modesResult.modes.forEach((m, i) => {
         const eeff = m.eps_eff != null ? m.eps_eff.toFixed(4) : '–';
         const star = m.overlap > 0.5 ? ' *' : '';
@@ -1437,7 +1441,8 @@ function renderModesTable() {
         // the raw eigensolve index (m.idx) is not meaningful to the user.
         html += `<tr class="${m.status}" data-idx="${i}">` +
             `<td>${i}</td><td class="status">${STATUS_LABEL[m.status] || m.status}${star}</td>` +
-            `<td>${eeff}</td><td>${m.overlap.toFixed(3)}</td></tr>`;
+            `<td>${eeff}</td><td>${m.overlap.toFixed(3)}</td>` +
+            (hasParity ? `<td>${m.parity || ''}</td>` : '') + '</tr>';
     });
     html += '</tbody></table>';
     container.innerHTML = html;

@@ -897,8 +897,8 @@ function nodalModeField(mesh, fm, vRe, vIm) {
 // format { tris, E }: the recovered nodal field (recoverNodalModeField) at the vertices
 // and the element field averaged per material region at the edge midpoints, each
 // triangle split in four at the midpoints. The magnitude is complex (|Re|^2 + |Im|^2),
-// so the eigenvector's arbitrary phase drops out.
-export function modeFieldMeshBlock(mesh, fm, vRe, vIm) {
+// so the eigenvector's arbitrary phase drops out. mirror adds the image about x = 0.
+export function modeFieldMeshBlock(mesh, fm, vRe, vIm, mirror = false) {
     const { nodes, tris, nTris, triEdges, nEdges } = mesh;
     const nod = recoverNodalModeField(mesh, fm, vRe, vIm);
     const { regionOf, nRegions: nR } = nod;
@@ -926,7 +926,7 @@ export function modeFieldMeshBlock(mesh, fm, vRe, vIm) {
             const m = 5 * (triEdges[3 * t + a] * nR + reg), c = mid[m + 4] || 1;
             mag[3 + a] = Math.hypot(mid[m], mid[m + 1], mid[m + 2], mid[m + 3]) / c;
         }
-    });
+    }, mirror);
 }
 
 // Resample a full-wave eigenmode's transverse E-field onto a regular grid.

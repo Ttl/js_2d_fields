@@ -1208,11 +1208,12 @@ export class TriBackend {
         // shared halfDomainSymmetry disables symmetry for broadside).
         // A medium may also veto the half domain outright. A rectangular waveguide is
         // mirror-symmetric and its fundamental has a magnetic wall at x=0, so the half
-        // solve would be valid, but resampleModeField has no parity/mirroring support the
-        // way resampleStatic does, so the plotted mode field would be blank for x < 0.
+        // solve would be valid, but its analytic seed and plot path are full-domain only.
         // (Routed through the solver, not tri_opts: app_solver overwrites tri_opts wholesale
         // after construction. MicrostripSolver also sets it for {symmetry: false}.)
-        this.symmetry = (this.opts.symmetry ?? true) && s.tri_symmetry !== false && !this.opts.domainBox &&
+        const boxCentred = !this.opts.domainBox
+            || Math.abs(dom.x_min + dom.x_max) < 1e-9 * (dom.x_max - dom.x_min);
+        this.symmetry = (this.opts.symmetry ?? true) && s.tri_symmetry !== false && boxCentred &&
             halfDomainSymmetry(s.conductors, s.dielectrics, s.domain_width, s.is_differential).ok;
 
         const tAbs = Math.max(Math.abs(s.t ?? 35e-6), 1e-9);
@@ -4057,50 +4058,31 @@ export class TriBackend {
     // return a classified list (propagating / evanescent / spurious / null-space), the
     // same way microstrip_viewer_gmsh.html does. Unlike solveAt (which picks only the
     // single quasi-TEM mode), this exposes EVERY converged mode so the UI can list them
-    // and plot each one's field. Uses the full domain (the modes backend is built with
-    // symmetry:false) and the natural wall BCs — no differential drive, since the
-    // eigenmodes are a property of the geometry, not the excitation.
-    // Returns { modes:[{idx, g2Re, g2Im, eps_eff|null, overlap, status}], nconv, N, nTris }.
+    // and plot each one's field. Natural wall BCs and no differential drive, since the
+    // eigenmodes are a property of the geometry, not the excitation. A mirror-symmetric
+    // line is solved on the half domain once per symmetry-plane parity.
+    // Returns { modes:[{idx, g2Re, g2Im, eps_eff|null, overlap, status, parity}], nconv, N, nTris },
+    // parity 'even' | 'odd' on a half domain (the potential's, 'even' = magnetic wall), else null.
     // Per-mode eigenvectors are cached for getModeField(); eps_eff is -γ²/k² for
     // propagating modes (γ²<0), null otherwise.
     solveModes(f, nev = 4) {
         if (!this.mesh) throw new Error('TriBackend: buildMesh() must be awaited before solving (mesh not built).');
         this._syncMaterials(f);
         const s = this.solver, cr = this.condRect, mesh = this.mesh;
-        const st = this._static[this.modeNames[0]];   // any cached static solve seeds the shift
-        const { fm, phiEps, eps_eff_static } = st;
+        const st0 = this._static[this.modeNames[0]];   // any cached static solve seeds the shift
         const k2 = (2 * Math.PI * f / c0) ** 2;
         // Radiating first-order ABC on the open walls (=== true, the Robin term in
         // assembleTriFEM): it absorbs outgoing waves, so the bound quasi-TEM mode comes
         // out once instead of as the near-degenerate duplicates of a closed box. 'gnd'
         // walls stay PEC. The 'pmc' freedom map has the same free DOFs and is reused,
         // only the assembled matrices differ.
+        // On a half domain the left wall is the symmetry plane, set per parity below.
         const w = cr.wallPEC || {};
         const abc = {};
-        if (!w.left) abc.left = true;
+        if (!w.left && !this.symmetry) abc.left = true;
         if (!w.right) abc.right = true;
         if (!w.top) abc.top = true;
         if (!w.bottom) abc.bottom = true;
-        let fem;
-        try { fem = assembleTriFEM(mesh, fm, k2, lossyEpsMap(mesh), abc, cr, null); }
-        catch (e) { return { modes: [], nconv: 0, error: String(e && e.message || e) }; }
-        const N = fem.N;
-        // Absolute ceiling (mirrors the FDM "Problem too large" guard) — return a clean
-        // error instead of letting the eigensolver heap-abort(). The mesh is already held to
-        // the triangle budget, so this only trips on extreme settings.
-        if (eigenSolveBytes(N, fem) > MAX_SOLVE_BYTES)
-            return { modes: [], nconv: 0, error: `Problem too large for the full-wave solver (~${(eigenSolveBytes(N, fem) / 1e9).toFixed(1)} GB). Reduce Max Nodes or the domain/frequency.` };
-        // Static-field "drive" seeds for every physical conductor excitation (single-ended:
-        // one; differential: even AND odd). A genuine quasi-TEM mode matches ONE of these
-        // (high overlap); a spurious discrete gradient mode matches none. All modes share
-        // this fm (symmetry off), so each drive's phiEps projects into the same DOF space.
-        // A waveguide has no conductor drive: the analytic fundamental takes the seed's
-        // place, so the `overlap` column becomes "overlap with the fundamental" instead of
-        // "overlap with the static quasi-TEM field", the same thing it means elsewhere.
-        const seeds = this._isWG
-            ? [this._wg.seed]
-            : this.modeNames.map(m => staticToEdgeDofs(this._static[m].phiEps, mesh, fm));
-        const seed = seeds[0];
         // Shift-invert centered on the quasi-TEM eigenvalue (-k²·eps_static) converges the
         // fundamental and the nearby higher-order modes first. Widen the Krylov subspace so
         // several modes resolve at once. ncvMax lets the eigensolver keep DOUBLING the
@@ -4110,16 +4092,11 @@ export class TriBackend {
         // fixed 20-vector pass, whose strict residual gate silently dropped them.
         // For a waveguide the equivalent centre is the fundamental's own eigenvalue,
         // γ² = kc² - k²*εr, which is known exactly rather than estimated from a static solve.
+        // Both parities of a half domain share the shift, so the nev modes nearest to it
+        // in their union are the nev modes the full domain returns.
         const shift = this._isWG
             ? this._wg.kc * this._wg.kc - k2 * maxEpsRe(mesh.epsMap)
-            : -k2 * eps_eff_static;
-        const ncv = Math.min(Math.max(2 * nev + 1, 20), N - 1);
-        const ncvMax = Math.min(320, N - 1);
-        let res;
-        try { res = this.ctx.helpers.solveGeneralized(N, fem.csrA, fem.csrB, [shift, 0], nev, ncv, seed, ncvMax); }
-        catch (e) { return { modes: [], nconv: 0, error: String(e && e.message || e) }; }
-        if (!res || !res.nconv) return { modes: [], nconv: 0 };
-
+            : -k2 * st0.eps_eff_static;
         const epsMax = Math.max(1, ...s.dielectrics.map(d => d.epsilon_r || 1));
         const nullThresh = k2 * 1e-6;
         // Classification. The lossy eigensolve (lossyEpsMap) damps the spurious
@@ -4139,62 +4116,134 @@ export class TriBackend {
         //     waveguide mode above its cutoff, propagating.
         const isEnclosed = !(abc.left || abc.right || abc.top || abc.bottom);
         let openMask = null;
-        const inOpenRegion = (vRe, vIm) => {
+        const inOpenRegion = (fm, vRe, vIm) => {
             if (isEnclosed) return false;
             openMask ??= openRegionMask(mesh, abc);
             return maskedEnergyFraction(mesh, fm, vRe, vIm, openMask) > 0.5;
         };
-        const list = [];
-        for (let i = 0; i < res.nconv; i++) {
-            const g2Re = res.evalsRe[i], g2Im = res.evalsIm[i];
-            const vRe = res.evecsRe.slice(i * N, (i + 1) * N);
-            const vIm = res.evecsIm.slice(i * N, (i + 1) * N);
-            // overlap of the transverse part with the BEST-matching conductor drive (for
-            // display and for auto-selecting the quasi-TEM mode, not for classification).
-            let overlap = 0;
-            for (const sd of seeds) {
-                let dot = 0, nS = 0, nV = 0;
-                for (let k = 0; k < fm.nFreeTransverse; k++) { dot += sd[k] * vRe[k]; nS += sd[k] ** 2; nV += vRe[k] ** 2; }
-                const o = nS > 0 && nV > 0 ? Math.abs(dot) / Math.sqrt(nS * nV) : 0;
-                if (o > overlap) overlap = o;
-            }
-            let status, eps_eff = null;
-            if (g2Re < -k2 * epsMax * 1.01) status = 'spurious';
-            else if (Math.abs(g2Re) < nullThresh) status = 'nullspace';
-            else if (g2Re < 0) {
-                const epsCand = -g2Re / k2;
-                // ε_eff ≈ 0 → null-space residue: |γ²| is negligible against the k²·ε ~ 10⁵
-                // mode scale (it only escaped the absolute nullThresh band), and such a mode
-                // is well separated from the genuine guided/cavity modes — classify it as
-                // null space rather than a real propagating mode. Above that, an OPEN domain
-                // still has no bound mode below the light line (ε_eff < 1 = radiation
-                // continuum) → spurious; an enclosed box keeps cavity modes as propagating.
-                if (epsCand < 1e-2) status = 'nullspace';
-                else { eps_eff = epsCand; status = (eps_eff < 1.0 && inOpenRegion(vRe, vIm)) ? 'spurious' : 'propagating'; }
-            } else status = 'evanescent';
-            list.push({ idx: i, g2Re, g2Im, eps_eff, overlap, status, vRe, vIm });
+        // One eigensolve on the full domain. A half domain takes two, a magnetic wall on
+        // the symmetry plane ('even', the potential's parity as in resampleStatic) and an
+        // electric wall ('odd'): every mode of the mirror-symmetric line has one of the
+        // two parities. Each solve has its own freedom map and its own static drives: the
+        // even/odd statics of a pair, the single-ended static for 'even' only (an odd
+        // mode of a single line is never quasi-TEM).
+        const parities = this.symmetry ? ['even', 'odd'] : [null];
+        const solves = [];
+        let Nmax = 0;
+        for (const parity of parities) {
+            const sts = parity === null ? this.modeNames.map(m => this._static[m])
+                : s.is_differential ? [this._static[parity]]
+                : parity === 'even' ? [st0] : [];
+            const abcP = { ...abc };
+            if (parity === 'even') abcP.left = 'pmc';
+            const fm = sts.length ? sts[0].fm
+                : buildTriFreedomMap(mesh, cr, modeConfig('odd', false, true, cr.wallPEC).abc);
+            let fem;
+            try { fem = assembleTriFEM(mesh, fm, k2, lossyEpsMap(mesh), abcP, cr, null); }
+            catch (e) { return { modes: [], nconv: 0, error: String(e && e.message || e) }; }
+            const N = fem.N;
+            Nmax = Math.max(Nmax, N);
+            // Absolute ceiling (mirrors the FDM "Problem too large" guard) — return a clean
+            // error instead of letting the eigensolver heap-abort(). The mesh is already held to
+            // the triangle budget, so this only trips on extreme settings.
+            if (eigenSolveBytes(N, fem) > MAX_SOLVE_BYTES)
+                return { modes: [], nconv: 0, error: `Problem too large for the full-wave solver (~${(eigenSolveBytes(N, fem) / 1e9).toFixed(1)} GB). Reduce Max Nodes or the domain/frequency.` };
+            // Static-field "drive" seeds for every physical conductor excitation (single-ended:
+            // one; differential: even AND odd). A genuine quasi-TEM mode matches ONE of these
+            // (high overlap); a spurious discrete gradient mode matches none.
+            // A waveguide has no conductor drive: the analytic fundamental takes the seed's
+            // place, so the `overlap` column becomes "overlap with the fundamental" instead of
+            // "overlap with the static quasi-TEM field", the same thing it means elsewhere.
+            const seeds = this._isWG
+                ? [this._wg.seed]
+                : sts.map(st => staticToEdgeDofs(st.phiEps, mesh, fm));
+            solves.push({ parity, sts, fm, fem, N, seeds, found: [], asked: 0 });
         }
+        // The n modes of one solve nearest to the shift, classified.
+        const run = (P, n) => {
+            const { parity, fm, fem, N, seeds } = P;
+            const ncv = Math.min(Math.max(2 * n + 1, 20), N - 1);
+            const ncvMax = Math.min(320, N - 1);
+            const res = this.ctx.helpers.solveGeneralized(N, fem.csrA, fem.csrB, [shift, 0], n, ncv, seeds[0] || null, ncvMax);
+            const found = [];
+            for (let i = 0; res && i < res.nconv; i++) {
+                const g2Re = res.evalsRe[i], g2Im = res.evalsIm[i];
+                const vRe = res.evecsRe.slice(i * N, (i + 1) * N);
+                const vIm = res.evecsIm.slice(i * N, (i + 1) * N);
+                // overlap of the transverse part with the BEST-matching conductor drive (for
+                // display and for auto-selecting the quasi-TEM mode, not for classification).
+                let overlap = 0;
+                for (const sd of seeds) {
+                    let dot = 0, nS = 0, nV = 0;
+                    for (let k = 0; k < fm.nFreeTransverse; k++) { dot += sd[k] * vRe[k]; nS += sd[k] ** 2; nV += vRe[k] ** 2; }
+                    const o = nS > 0 && nV > 0 ? Math.abs(dot) / Math.sqrt(nS * nV) : 0;
+                    if (o > overlap) overlap = o;
+                }
+                let status, eps_eff = null;
+                if (g2Re < -k2 * epsMax * 1.01) status = 'spurious';
+                else if (Math.abs(g2Re) < nullThresh) status = 'nullspace';
+                else if (g2Re < 0) {
+                    const epsCand = -g2Re / k2;
+                    // ε_eff ≈ 0 → null-space residue: |γ²| is negligible against the k²·ε ~ 10⁵
+                    // mode scale (it only escaped the absolute nullThresh band), and such a mode
+                    // is well separated from the genuine guided/cavity modes — classify it as
+                    // null space rather than a real propagating mode. Above that, an OPEN domain
+                    // still has no bound mode below the light line (ε_eff < 1 = radiation
+                    // continuum) → spurious; an enclosed box keeps cavity modes as propagating.
+                    if (epsCand < 1e-2) status = 'nullspace';
+                    else { eps_eff = epsCand; status = (eps_eff < 1.0 && inOpenRegion(fm, vRe, vIm)) ? 'spurious' : 'propagating'; }
+                } else status = 'evanescent';
+                found.push({ idx: i, g2Re, g2Im, eps_eff, overlap, status, parity, fm, vRe, vIm });
+            }
+            P.found = found; P.asked = n;
+        };
+        const dist = m => Math.hypot(m.g2Re - shift, m.g2Im);
+        const list = [];
+        try {
+            // The nev nearest modes split about evenly between the parities, and the cost
+            // of a solve grows quickly with the number of modes asked for. Each parity
+            // starts with a little over half. One that returned all it was asked for,
+            // every one of them nearer than the nev-th mode of the union, may hold more
+            // inside that distance and is solved again for more.
+            const first = solves.length > 1 ? Math.min(nev, Math.ceil(nev / 2) + 2) : nev;
+            for (const P of solves) run(P, first);
+            for (;;) {
+                const all = solves.flatMap(P => P.found).sort((a, b) => dist(a) - dist(b));
+                const cut = all.length >= nev ? dist(all[nev - 1]) : Infinity;
+                const open = solves.filter(P => P.asked < nev && P.found.length >= P.asked
+                    && Math.max(...P.found.map(dist)) < cut);
+                if (!open.length) { list.push(...all.slice(0, nev)); break; }
+                for (const P of open) run(P, Math.min(nev, 2 * P.asked));
+            }
+        } catch (e) { return { modes: [], nconv: 0, error: String(e && e.message || e) }; }
+        const nconv = solves.reduce((a, P) => a + P.found.length, 0);
         // Quasi-TEM hunt: when none of the modes near the static shift overlaps the
         // conductor drive, the quasi-TEM has dispersed out of the requested set (far
         // above the quasi-TEM regime it approaches max eps_r behind a dense cluster of
         // surface-wave modes). The shift-ladder pick finds it and it joins the list, so
-        // the tab always shows the mode the line is driven in.
-        if (!this._isWG && !list.some(m => m.status === 'propagating' && m.overlap >= 0.5)) {
-            const { fw } = this._eigenPick(st, f, phiEps, eps_eff_static);
+        // the tab always shows the mode the line is driven in. On a half domain each
+        // parity with a static drive is hunted on its own.
+        for (const { parity, sts, fm, N } of solves) {
+            if (this._isWG || !sts.length) continue;
+            const mine = solves.length > 1 ? list.filter(m => m.parity === parity) : list;
+            if (mine.some(m => m.status === 'propagating' && m.overlap >= 0.5)) continue;
+            const st = sts[0];
+            const { fw } = this._eigenPick(st, f, st.phiEps, st.eps_eff_static);
             if (fw && fw.vRe && fw.vRe.length === N && fw.bestOvl >= 0.5
-                && !list.some(m => Math.abs(m.g2Re - fw.g2Re) <= 1e-3 * Math.abs(fw.g2Re))) {
+                && !mine.some(m => Math.abs(m.g2Re - fw.g2Re) <= 1e-3 * Math.abs(fw.g2Re))) {
                 list.push({ idx: -1, g2Re: fw.g2Re, g2Im: fw.g2Im, eps_eff: fw.eps, overlap: fw.bestOvl,
-                            status: 'propagating', vRe: fw.vRe, vIm: fw.vIm, hunted: true });
+                            status: 'propagating', parity, fm, vRe: fw.vRe, vIm: fw.vIm, hunted: true });
             }
         }
+        if (!list.length) return { modes: [], nconv: 0 };
         list.sort((a, b) => a.g2Re - b.g2Re);
-        this._modesState = { fm, list, f, k2 };
+        this._modesState = { list, f, k2 };
         // The listed modes are those of the cross-section as drawn. Grounds that no
         // conductor or PEC wall connects float against each other here, unlike in the
         // RLGC solve (see _eigenAbc), so parallel-plate modes between them are listed
         // as well and the quasi-TEM modes can hybridize with them.
         const warnings = [];
-        if (!this._isWG && this._groundsFloat(abc)) {
+        if (!this._isWG && this._groundsFloat(this.symmetry ? { ...abc, left: 'pmc' } : abc)) {
             warnings.push({ type: 'floating-grounds', message:
                 'The ground conductors are not connected in this cross-section, so modes with '
                 + 'the grounds at different potentials (parallel-plate modes) are listed too and '
@@ -4203,8 +4252,8 @@ export class TriBackend {
                 + 'here as well (this adds box resonances at high frequency).' });
         }
         return {
-            modes: list.map(({ vRe, vIm, ...m }) => m),   // strip eigenvectors from the summary
-            nconv: res.nconv, N, nTris: mesh.nTris, warnings,
+            modes: list.map(({ vRe, vIm, fm, ...m }) => m),   // strip eigenvectors from the summary
+            nconv, N: Nmax, nTris: mesh.nTris, symmetry: !!this.symmetry, warnings,
         };
     }
 
@@ -4233,11 +4282,12 @@ export class TriBackend {
         const x = new Float64Array(nx), y = new Float64Array(ny);
         for (let i = 0; i < nx; i++) x[i] = d.x_min + dx * (i + 0.5);
         for (let j = 0; j < ny; j++) y[j] = d.y_min + dy * (j + 0.5);
-        const grid = resampleModeField(this.mesh, ms.fm, m.vRe, m.vIm, this.domain,
-            { resolution: this.opts.resolution, grid: { x, y } });
+        // A half-domain mode is mirrored onto x < 0 with its parity.
+        const grid = resampleModeField(this.mesh, m.fm, m.vRe, m.vIm, this.domain,
+            { resolution: this.opts.resolution, grid: { x, y }, parity: m.parity });
         // |E| on the triangles, which the plot draws instead of the grid: sharp at
         // curved conductor and dielectric faces, where the grid staircases.
-        grid.mesh = modeFieldMeshBlock(this.mesh, ms.fm, m.vRe, m.vIm);
+        grid.mesh = modeFieldMeshBlock(this.mesh, m.fm, m.vRe, m.vIm, !!m.parity);
         return grid;
     }
 

@@ -6,7 +6,7 @@ import { applyDjordjevicSarkar } from './djordjevic_sarkar.js';
 import { hasConductiveDielectric, conductiveOmega, complexEps, conductiveDielectricWarning, dcConductance,
     dcConductanceMatrix } from './conductive_dielectric.js';
 import { dcLineLimit, lineAttenuation } from './line_params.js';
-import { classifyModalDecomposition, conductorFinishKey, modalCurrents } from './geometry_symmetry.js';
+import { classifyModalDecomposition, conductorFinishKey, halfDomainSymmetry, modalCurrents } from './geometry_symmetry.js';
 import { buildPhysicalRLGC } from './sparameters.js';
 import { visibleAreas, platedThrough, platingArea, insideRingHole, bodyDistance, shapeArea } from './shapes.js';
 import { unlimitedGrounds } from './wall_grounds.js';
@@ -756,6 +756,7 @@ export class FieldSolver2D {
                 }
             }
             let tris = 2 * (W / triCoarse) * (H / triCoarse);     // coarse background
+            if (modesOpts && modesOpts.half) tris /= 2;           // half-domain mesh
             if (!modesCap && lambdaLimited) tris += 2 * (Lx / hWave) * (Ly / hWave);   // active wavelength patch
             if (tris > triBudget) {
                 throw new Error(
@@ -3463,8 +3464,8 @@ export class FieldSolver2D {
 
     // ---- Mode viewer ----------------------------------------------------------
     // Solve the full-wave eigenproblem for the lowest `nev` modes at `freq` and return
-    // a classified list (see TriBackend.solveModes). Always the triangular backend on
-    // the full domain (symmetry off), so symmetric and antisymmetric modes both appear,
+    // a classified list (see TriBackend.solveModes). Always the triangular backend, on
+    // the half domain for a mirror-symmetric line (refineOpts.symmetry false: full domain),
     // on its own backend instance (_modesBackend) beside the main solve's _triBackend.
     // refineOpts carries the sidebar adaptive-mesh controls (maxRefineIters, refineTol,
     // maxNodes) into buildMesh, plus the Modes tab's wavelengthDensity (cells per
@@ -3480,8 +3481,13 @@ export class FieldSolver2D {
         // here would apply the FDM tensor-grid rules (falsely rejecting fine features
         // the tri mesher grades locally, and skipping the whole-domain wavelength check
         // that stops an electrically huge modes mesh from hanging gmsh).
+        // The half domain TriBackend.buildMesh will pick for a mirror-symmetric line
+        // meshes half the area.
+        const half = (refineOpts.symmetry ?? this.tri_opts?.symmetry ?? true) && this.tri_symmetry !== false
+            && (!domainBox || Math.abs(domainBox.x_min + domainBox.x_max) < 1e-9 * (domainBox.x_max - domainBox.x_min))
+            && halfDomainSymmetry(this.conductors, this.dielectrics, this.domain_width, this.is_differential).ok;
         this._check_meshability(refineOpts.maxNodes ?? 20000, freq,
-            { wavelengthDensity: refineOpts.wavelengthDensity, domainBox });
+            { wavelengthDensity: refineOpts.wavelengthDensity, domainBox, half });
         const { initTriBackend, TriBackend } = await import('./tri_solver/tri_backend.js');
         const ctx = await initTriBackend();
         // modesFreq lets buildMesh size the bulk to the wavelength at this frequency, so
@@ -3490,7 +3496,7 @@ export class FieldSolver2D {
         // Mesh.Algorithm 1 (MeshAdapt) gives the cleanest eigenmode spectrum for the mode
         // viewer (fewer spurious low-ε_eff artifacts than the default frontal-Delaunay).
         const { shouldStop = null, shrinkDomain = false, ...meshOpts } = refineOpts;
-        const opts = { ...(this.tri_opts || {}), symmetry: false, modesFreq: freq,
+        const opts = { ...(this.tri_opts || {}), modesFreq: freq,
             gmshOptions: { 'Mesh.Algorithm': 1 }, ...meshOpts, domainBox };
         const tri = new TriBackend(ctx, this, opts);
         await tri.buildMesh(onProgress, shouldStop);   // adaptive refinement passes, emitted via onProgress
