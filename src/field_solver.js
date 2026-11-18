@@ -751,11 +751,31 @@ export class FieldSolver2D {
                     triCause = `the ${fmtL(W)}×${fmtL(H)} domain is electrically large at ` +
                         `${(freq / 1e9).toFixed(2)} GHz (λ≈${lambdaMm} in ε_r=${epsMax.toFixed(1)}); ` +
                         `the Modes solve resolves the whole domain at ${nLambda} cells/λ ` +
-                        `(~${fmtL(triCoarse)} cells) to keep cavity/higher-order modes trustworthy`;
+                        `(~${fmtL(triCoarse)} cells in the densest dielectric) to keep cavity/higher-order modes trustworthy`;
                     triRemedy = 'lower the Modes frequency or Mesh density, shrink the enclosure, or raise Max Nodes';
                 }
             }
             let tris = 2 * (W / triCoarse) * (H / triCoarse);     // coarse background
+            if (modesCap && modesOpts.materialWavelength !== false) {
+                // The mesher resolves each dielectric at its own wavelength and the rest
+                // at the free-space one (TriBackend._bulkCaps), with a quarter-wavelength
+                // layer around each dielectric at the dielectric's size.
+                const nLambda = modesOpts.wavelengthDensity > 0 ? modesOpts.wavelengthDensity : 8;
+                const lam0 = CONSTANTS.C / freq, blend = lam0 / 4;
+                const geom = Math.max(Math.min(W, H) / 2, hFine);
+                const size = (eps) => Math.max(Math.min(lam0 / nLambda / Math.sqrt(eps), geom), hFine);
+                const x0 = box ? box.x_min : -W / 2, x1 = x0 + W, y1 = yBottom + H;
+                let rest = W * H;
+                tris = 0;
+                for (const d of (this.dielectrics || [])) {
+                    if (!((d.epsilon_r || 1) > 1.001)) continue;
+                    const a = Math.min(rest, Math.max(0, Math.min(d.x_max + blend, x1) - Math.max(d.x_min - blend, x0))
+                        * Math.max(0, Math.min(d.y_max + blend, y1) - Math.max(d.y_min - blend, yBottom)));
+                    rest -= a;
+                    tris += 2 * a / size(d.epsilon_r) ** 2;
+                }
+                tris += 2 * rest / size(1) ** 2;
+            }
             if (modesOpts && modesOpts.half) tris /= 2;           // half-domain mesh
             if (!modesCap && lambdaLimited) tris += 2 * (Lx / hWave) * (Ly / hWave);   // active wavelength patch
             if (tris > triBudget) {
@@ -3487,7 +3507,8 @@ export class FieldSolver2D {
             && (!domainBox || Math.abs(domainBox.x_min + domainBox.x_max) < 1e-9 * (domainBox.x_max - domainBox.x_min))
             && halfDomainSymmetry(this.conductors, this.dielectrics, this.domain_width, this.is_differential).ok;
         this._check_meshability(refineOpts.maxNodes ?? 20000, freq,
-            { wavelengthDensity: refineOpts.wavelengthDensity, domainBox, half });
+            { wavelengthDensity: refineOpts.wavelengthDensity, domainBox, half,
+              materialWavelength: refineOpts.materialWavelength });
         const { initTriBackend, TriBackend } = await import('./tri_solver/tri_backend.js');
         const ctx = await initTriBackend();
         // modesFreq lets buildMesh size the bulk to the wavelength at this frequency, so

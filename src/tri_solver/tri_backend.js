@@ -1120,20 +1120,63 @@ export class TriBackend {
 
     get modeNames() { return this.solver.is_differential ? ['odd', 'even'] : ['single']; }
 
-    // Cap a bulk element size to a fraction of the shortest in-medium wavelength at the
+    // Cap a bulk element size to a fraction of the free-space wavelength at the
     // mode-viewer frequency (opts.modesFreq), so high-frequency cavity / higher-order modes
     // are actually resolved. Without this, a genuine high-f mode is under-resolved on the
     // geometry-scale mesh, drifts between the fine and coarse solves, and the mesh-convergence
     // test mis-flags it as spurious. No effect in the quasi-TEM regime (λ/N ≫ geometry hCoarse).
-    // opts.wavelengthDensity sets the cells-per-wavelength N (default 12); lower values trade
-    // higher-order-mode reliability for a much smaller mesh (nTris ∝ N²).
+    // opts.wavelengthDensity sets the cells-per-wavelength N (default 8); lower values trade
+    // higher-order-mode reliability for a much smaller mesh (nTris ∝ N²). The dielectrics
+    // are capped at their own shorter wavelength by _bulkCaps.
     _wavelengthCap(h) {
         const f = this.opts.modesFreq;
         if (!f) return h;
         const nLambda = this.opts.wavelengthDensity > 0 ? this.opts.wavelengthDensity : 8;
-        const epsMax = Math.max(1, ...this.solver.dielectrics.map(d => d.epsilon_r || 1));
-        const lamMin = c0 / (f * Math.sqrt(epsMax));
-        return Math.min(h, lamMin / nLambda);
+        return Math.min(h, c0 / f / nLambda);
+    }
+
+    // Size caps of the dielectrics for the Modes mesh, as occ_to_mesh bulkCaps: each
+    // dielectric at N cells per wavelength in it, relative to the bulk size hCoarse.
+    // blend: the layer outside a dielectric over which the size returns to hCoarse. The
+    // field in the air next to a dielectric varies along the interface as it does in
+    // the dielectric and decays over 1 / (k0 * sqrt(eps_eff - 1)), about a tenth of the
+    // free-space wavelength, so a quarter wavelength covers it.
+    // opts.materialWavelength = false: every region at the shortest wavelength.
+    _bulkCaps(hCoarse) {
+        const f = this.opts.modesFreq;
+        if (!f) return null;
+        const nLambda = this.opts.wavelengthDensity > 0 ? this.opts.wavelengthDensity : 8;
+        const diels = this.solver.dielectrics.filter(d => (d.epsilon_r || 1) > 1.001);
+        if (this.opts.materialWavelength === false) {
+            const size = c0 / f / nLambda / Math.sqrt(Math.max(1, ...diels.map(d => d.epsilon_r)));
+            const dom = this.domain;
+            return size < hCoarse
+                ? { caps: [{ x0: dom.x_min, x1: dom.x_max, y0: dom.y_min, y1: dom.y_max, ratio: size / hCoarse }], blend: 0 }
+                : null;
+        }
+        const caps = [];
+        for (const d of diels) {
+            const size = c0 / f / nLambda / Math.sqrt(d.epsilon_r);
+            if (size < hCoarse) caps.push({ x0: d.x_min, x1: d.x_max, y0: d.y_min, y1: d.y_max, ratio: size / hCoarse });
+        }
+        return caps.length ? { caps, blend: (this.opts.capBlend ?? 0.25) * c0 / f } : null;
+    }
+
+    // Triangles the wavelength sizing of the Modes mesh costs (bulk at hCoarse, each
+    // capped dielectric with its blend layer at its own size), 0 while the geometric
+    // bulk size hGeom already resolves the wavelength. Counted as in estimateOccTriCount.
+    _modesWaveTris(hCoarse, bulkCaps, hGeom) {
+        if (!this.opts.modesFreq || (!bulkCaps && hCoarse >= hGeom)) return 0;
+        const K = 0.33, dom = this.domain, x0 = this.symmetry ? 0 : dom.x_min;
+        let rest = (dom.x_max - x0) * (dom.y_max - dom.y_min), tris = 0;
+        for (const c of (bulkCaps ? bulkCaps.caps : [])) {
+            const b = bulkCaps.blend;
+            const a = Math.min(rest, Math.max(0, Math.min(c.x1 + b, dom.x_max) - Math.max(c.x0 - b, x0))
+                * Math.max(0, Math.min(c.y1 + b, dom.y_max) - Math.max(c.y0 - b, dom.y_min)));
+            rest -= a;
+            tris += a / (K * (hCoarse * c.ratio) ** 2);
+        }
+        return tris + rest / (K * hCoarse * hCoarse);
     }
 
     // Wavelength cap for the main solve at the highest frequency the solve will see
@@ -1273,7 +1316,8 @@ export class TriBackend {
         const hFineFloor = (mqsPre && gapRef > 0) ? Math.min(wRef, 2 * gapRef) / 4 : 0;
         let hFine = this.opts.hFine ?? hints.hFine
             ?? Math.min(Math.max((mqsPre ? 2 : 1) * tAbs, hFineFloor), wRef / 4) * 1.5;
-        let hCoarse = this._wavelengthCap(this.opts.hCoarse ?? hints.hCoarse ?? (dom.y_max - dom.y_min) / 5);
+        const hCoarseGeom = this.opts.hCoarse ?? hints.hCoarse ?? (dom.y_max - dom.y_min) / 5;
+        let hCoarse = this._wavelengthCap(hCoarseGeom);
         // Triangle budget derived from the Max Nodes setting (memory parity with the FDM
         // backend — see maxTrisForBudget). Cap the INITIAL mesh here: element count ∝ 1/h²,
         // so if the feature-/wavelength-sized start overshoots its target (initTris: thin
@@ -1286,13 +1330,14 @@ export class TriBackend {
         const nearField = this._nearFieldCap(hCoarse, maxTris);
         this.nearField = nearField;
         if (nearField) hCoarse = nearField.bulk;
+        const bulkCaps = this._bulkCaps(hCoarse);
         // The initial mesh is sized to a share of the budget: the refiner only splits,
         // so triangles the initial mesh spends where the field turns out not to need
         // them are never recovered, and the adaptive passes need the rest of the
         // budget to put elements where the error indicators say. A wavelength cap adds
         // its own cost on top, the passes do not refine for the wavelength.
         const initTris = Math.min(maxTris, Math.round(maxTris * (this.opts.initialMeshShare ?? INITIAL_MESH_SHARE)
-            + (nearField ? nearField.tris : 0)));
+            + (nearField ? nearField.tris : 0) + this._modesWaveTris(hCoarse, bulkCaps, hCoarseGeom)));
         let mesh, prevAtt = null;   // previous attempt's (h, nTris), for the scaling fit
         // Over budget, the initial mesh first coarsens the surface size on passive-ground
         // curves (gndScale, see occ_to_mesh gndSizeScale) and only then hFine/hCoarse
@@ -1310,6 +1355,7 @@ export class TriBackend {
         const occBase = {
             conductors: s.conductors, dielectrics: s.dielectrics,
             domain: dom, boundaries: s.boundaries, symmetry: this.symmetry, nearField,
+            bulkCaps: bulkCaps && bulkCaps.caps, bulkCapBlend: bulkCaps && bulkCaps.blend,
             // Conductor interiors are meshed only for the MQS volume eddy-current
             // solve. mqsPre is the same applicability test _modeAtFreq uses. On
             // the perturbation path those elements carry no DOFs, every
@@ -4159,6 +4205,12 @@ export class TriBackend {
                 : sts.map(st => staticToEdgeDofs(st.phiEps, mesh, fm));
             solves.push({ parity, sts, fm, fem, N, seeds, found: [], asked: 0 });
         }
+        // Overlap of a mode's transverse part with a static drive.
+        const seedOverlap = (sd, vRe, fm) => {
+            let dot = 0, nS = 0, nV = 0;
+            for (let k = 0; k < fm.nFreeTransverse; k++) { dot += sd[k] * vRe[k]; nS += sd[k] ** 2; nV += vRe[k] ** 2; }
+            return nS > 0 && nV > 0 ? Math.abs(dot) / Math.sqrt(nS * nV) : 0;
+        };
         // The n modes of one solve nearest to the shift, classified.
         const run = (P, n) => {
             const { parity, fm, fem, N, seeds } = P;
@@ -4172,13 +4224,8 @@ export class TriBackend {
                 const vIm = res.evecsIm.slice(i * N, (i + 1) * N);
                 // overlap of the transverse part with the BEST-matching conductor drive (for
                 // display and for auto-selecting the quasi-TEM mode, not for classification).
-                let overlap = 0;
-                for (const sd of seeds) {
-                    let dot = 0, nS = 0, nV = 0;
-                    for (let k = 0; k < fm.nFreeTransverse; k++) { dot += sd[k] * vRe[k]; nS += sd[k] ** 2; nV += vRe[k] ** 2; }
-                    const o = nS > 0 && nV > 0 ? Math.abs(dot) / Math.sqrt(nS * nV) : 0;
-                    if (o > overlap) overlap = o;
-                }
+                const ovls = seeds.map(sd => seedOverlap(sd, vRe, fm));
+                const overlap = Math.max(0, ...ovls);
                 let status, eps_eff = null;
                 if (g2Re < -k2 * epsMax * 1.01) status = 'spurious';
                 else if (Math.abs(g2Re) < nullThresh) status = 'nullspace';
@@ -4193,7 +4240,7 @@ export class TriBackend {
                     if (epsCand < 1e-2) status = 'nullspace';
                     else { eps_eff = epsCand; status = (eps_eff < 1.0 && inOpenRegion(fm, vRe, vIm)) ? 'spurious' : 'propagating'; }
                 } else status = 'evanescent';
-                found.push({ idx: i, g2Re, g2Im, eps_eff, overlap, status, parity, fm, vRe, vIm });
+                found.push({ idx: i, g2Re, g2Im, eps_eff, overlap, ovls, status, parity, fm, vRe, vIm });
             }
             P.found = found; P.asked = n;
         };
@@ -4217,23 +4264,32 @@ export class TriBackend {
             }
         } catch (e) { return { modes: [], nconv: 0, error: String(e && e.message || e) }; }
         const nconv = solves.reduce((a, P) => a + P.found.length, 0);
-        // Quasi-TEM hunt: when none of the modes near the static shift overlaps the
-        // conductor drive, the quasi-TEM has dispersed out of the requested set (far
+        // Quasi-TEM hunt: when none of the modes near the static shift overlaps a
+        // conductor drive, its quasi-TEM has dispersed out of the requested set (far
         // above the quasi-TEM regime it approaches max eps_r behind a dense cluster of
         // surface-wave modes). The shift-ladder pick finds it and it joins the list, so
-        // the tab always shows the mode the line is driven in. On a half domain each
-        // parity with a static drive is hunted on its own.
-        for (const { parity, sts, fm, N } of solves) {
-            if (this._isWG || !sts.length) continue;
+        // the tab shows every mode the line is driven in. Each drive is hunted on its
+        // own: the even and odd modes of a pair disperse out of the set separately.
+        // A drive still without a mode has none: its field is spread over several
+        // modes, none of them the line's (noDrive).
+        const noDrive = [];
+        for (const { parity, sts, fm, N, seeds } of solves) {
+            if (this._isWG) continue;
             const mine = solves.length > 1 ? list.filter(m => m.parity === parity) : list;
-            if (mine.some(m => m.status === 'propagating' && m.overlap >= 0.5)) continue;
-            const st = sts[0];
-            const { fw } = this._eigenPick(st, f, st.phiEps, st.eps_eff_static);
-            if (fw && fw.vRe && fw.vRe.length === N && fw.bestOvl >= 0.5
-                && !mine.some(m => Math.abs(m.g2Re - fw.g2Re) <= 1e-3 * Math.abs(fw.g2Re))) {
-                list.push({ idx: -1, g2Re: fw.g2Re, g2Im: fw.g2Im, eps_eff: fw.eps, overlap: fw.bestOvl,
-                            status: 'propagating', parity, fm, vRe: fw.vRe, vIm: fw.vIm, hunted: true });
-            }
+            sts.forEach((st, k) => {
+                const driven = m => m.status === 'propagating' && m.ovls[k] >= 0.5;
+                if (mine.some(driven)) return;
+                const { fw } = this._eigenPick(st, f, st.phiEps, st.eps_eff_static);
+                if (fw && fw.vRe && fw.vRe.length === N && fw.bestOvl >= 0.5
+                    && !list.some(m => m.fm === fm && Math.abs(m.g2Re - fw.g2Re) <= 1e-3 * Math.abs(fw.g2Re))) {
+                    const ovls = seeds.map(sd => seedOverlap(sd, fw.vRe, fm));
+                    list.push({ idx: -1, g2Re: fw.g2Re, g2Im: fw.g2Im, eps_eff: fw.eps, overlap: Math.max(0, ...ovls), ovls,
+                                status: 'propagating', parity, fm, vRe: fw.vRe, vIm: fw.vIm, hunted: true });
+                } else {
+                    const best = Math.max(0, ...mine.filter(m => m.status === 'propagating').map(m => m.ovls[k]));
+                    noDrive.push({ name: s.is_differential ? (parity || this.modeNames[k]) : null, best });
+                }
+            });
         }
         if (!list.length) return { modes: [], nconv: 0 };
         list.sort((a, b) => a.g2Re - b.g2Re);
@@ -4251,8 +4307,16 @@ export class TriBackend {
                 + 'treats the grounds as connected. Enable enclosure side walls to connect them '
                 + 'here as well (this adds box resonances at high frequency).' });
         }
+        if (noDrive.length) {
+            const which = noDrive.map(d => (d.name ? `${d.name} ` : '') + `(best overlap ${d.best.toFixed(2)})`).join(', ');
+            warnings.push({ type: 'no-quasi-tem', message:
+                `No single mode carries the quasi-TEM field of the line at this frequency: ${which}. `
+                + 'Its field is spread over several modes. '
+                + (warnings.length ? 'With unconnected grounds the line mode leaks into the parallel-plate modes between them.'
+                    : 'The line mode has coupled to higher-order modes of the cross-section.') });
+        }
         return {
-            modes: list.map(({ vRe, vIm, fm, ...m }) => m),   // strip eigenvectors from the summary
+            modes: list.map(({ vRe, vIm, fm, ovls, ...m }) => m),   // strip eigenvectors from the summary
             nconv, N: Nmax, nTris: mesh.nTris, symmetry: !!this.symmetry, warnings,
         };
     }

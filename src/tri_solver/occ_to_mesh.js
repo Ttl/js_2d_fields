@@ -305,7 +305,17 @@ export function estimateOccTriCount(st, sz) {
         if (st.interior && st.gndArea > 0) ext += Math.min(int, st.gndArea / (K * sG * sG));
         return ext;
     };
-    const bulk = sz.hCoarse > 0 ? st.area / (K * sz.hCoarse * sz.hCoarse) : 0;
+    // Bulk: capped boxes at their own size (st.caps), the rest at hCoarse.
+    let bulk = 0;
+    if (sz.hCoarse > 0) {
+        let rest = st.area;
+        for (const c of (st.caps || [])) {
+            const a = Math.min(c.area, rest);
+            rest -= a;
+            bulk += a / (K * (sz.hCoarse * c.ratio) ** 2);
+        }
+        bulk += rest / (K * sz.hCoarse * sz.hCoarse);
+    }
     const gnd = st.gndSamples && st.gndGradeRate > 0 ? graded(sz.sizeMinGnd)
         : cls(st.gndLen, st.gndLenExt ?? st.gndLen, st.gndArea, st.gndThin, sz.sizeMinGnd);
     return cls(st.sigLen, st.sigLenExt ?? st.sigLen, st.sigArea, st.sigThin, sz.sizeMin) + gnd + bulk;
@@ -693,6 +703,17 @@ export function buildOccMeshFromGeometry(G, opts) {
     const gndScale = Math.max(1, opts.gndSizeScale ?? 1);
     const sizeMinGnd = Math.min(sizeMin * gndScale, hCoarse);
     Object.assign(sizeStats, { sizeMin, sizeMinGnd, hFine, hCoarse, gradeRate });
+    // Bulk size caps (opts.bulkCaps: [{ x0, x1, y0, y1, ratio }], the size inside the
+    // box is ratio * hCoarse): the Modes solve resolves the wavelength of each
+    // dielectric rather than the shortest one everywhere. Outside a box the size
+    // returns to hCoarse over opts.bulkCapBlend, where the field next to the dielectric
+    // still varies on the dielectric's scale. The estimator counts each box with its
+    // blend layer at the box size.
+    const bulkCaps = (opts.bulkCaps || []).filter(c => c.ratio > 0 && c.ratio < 1);
+    const capBlend = Math.max(0, opts.bulkCapBlend ?? 0);
+    sizeStats.caps = bulkCaps.map(c => ({ ratio: c.ratio,
+        area: Math.max(0, Math.min(c.x1 + capBlend, X1) - Math.max(c.x0 - capBlend, X0))
+            * Math.max(0, Math.min(c.y1 + capBlend, Y1) - Math.max(c.y0 - capBlend, Y0)) }));
     if (globalThis.__OCC_DEBUG__) console.error('[occ] condRects', condRects.length, 'sigCurves', sigCurves.size, 'gndCurves', gndCurves.size, 'hFine', hFine, 'sizeMin', sizeMin, 'sizeMinGnd', sizeMinGnd, 'hCoarse', hCoarse, 'stats', JSON.stringify(sizeStats));
     {
         // sizeMin (conductor-surface element size) is finer than the global hFine so the
@@ -750,6 +771,15 @@ export function buildOccMeshFromGeometry(G, opts) {
         const nf = opts.nearField;
         if (nf && nf.size > 0 && nf.size < hCoarse && sigCurves.size > 0) {
             fields.push(addCurveField(sigCurves, nf.size, nf.dist));
+        }
+        for (const c of bulkCaps) {
+            const fb = G._gmshModelMeshFieldAdd(_cstr(G, 'Box'), -1, ierr); check('FieldAdd Box');
+            const set = (k, v) => G._gmshModelMeshFieldSetNumber(fb, _cstr(G, k), v * OCC_SCALE, ierr);
+            set('VIn', hCoarse * c.ratio); set('VOut', hCoarse);
+            set('XMin', c.x0); set('XMax', c.x1); set('YMin', c.y0); set('YMax', c.y1);
+            set('ZMin', -1); set('ZMax', 1); set('Thickness', capBlend);
+            check('Box');
+            fields.push(fb);
         }
         if (fields.length === 1) {
             G._gmshModelMeshFieldSetAsBackgroundMesh(fields[0], ierr); check('SetBackground');

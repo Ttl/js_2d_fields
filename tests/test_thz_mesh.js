@@ -94,9 +94,13 @@ async function modes(opts, f, extra) {
         check('100 GHz: fewer triangles with the shrunken domain', shrunk.nTris < full.nTris, `${shrunk.nTris} vs ${full.nTris} (${shrunk.secs.toFixed(1)} s vs ${full.secs.toFixed(1)} s)`);
         check('100 GHz: quasi-TEM eps_eff within 1%', rel(shrunk.eps, full.eps) < 0.01, `${shrunk.eps.toFixed(4)} vs ${full.eps.toFixed(4)}`);
     }
-    const refused = await modes({ freq: 300e9 }, 300e9, { shrinkDomain: false });
+    // The air is meshed at its own wavelength, so the auto-sized domain still fits at
+    // 300 GHz. At 600 GHz it does not, and the shrunken one does.
+    const refused = await modes({ freq: 600e9 }, 600e9, { shrinkDomain: false });
+    const fits = await modes({ freq: 600e9 }, 600e9, { shrinkDomain: true });
+    check('600 GHz: full domain refused at the default budget (control)', !refused.ok, refused.err ? 'refused' : 'solved');
+    check('600 GHz: shrunken domain solves', fits.ok && fits.eps > 3.8, fits.err || `${fits.nTris} tris, eps_eff ${fits.eps.toFixed(4)}`);
     const solved = await modes({ freq: 300e9 }, 300e9, { shrinkDomain: true });
-    check('300 GHz: full domain refused at the default budget (control)', !refused.ok, refused.err || 'solved');
     check('300 GHz: shrunken domain solves', solved.ok, solved.err || `${solved.nTris} tris, ${solved.secs.toFixed(1)} s`);
     if (solved.ok) {
         const mainSolve = await main({ freq: 300e9 });
