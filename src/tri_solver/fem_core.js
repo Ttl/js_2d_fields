@@ -330,6 +330,36 @@ export function createWasmHelpers(M) {
     return { allocInt32, allocFloat64, readFloat64, solveGeneralized, solveSparseMulti, solveComplexSymmetric };
 }
 
+// One small call of each eigensolver routine. V8 runs a WASM function in baseline code until
+// it has seen enough work in it, and swaps in the optimized code only at the next call.
+// The solver loops are inlined into one function per entry, so a first call that is
+// also a long one (the Modes eigensolve, 4 s on a 10k-unknown pencil) would run
+// baseline throughout at about three times the cost. Each call here is a 400-unknown
+// chain, about 20 ms, and the optimized code is ready by the time a mesh is. The
+// complex and the real pencil run separate routines. The direct solves are left out:
+// their long calls measured the same cold and warm. TRI_NO_WARMUP=1 (node) skips it.
+export function warmUpWasm(helpers) {
+    if (typeof process !== 'undefined' && process.env && process.env.TRI_NO_WARMUP) return;
+    const N = 400, rowPtr = new Int32Array(N + 1), col = [], re = [], im = [];
+    for (let i = 0; i < N; i++) {
+        for (const j of [i - 1, i, i + 1]) {
+            if (j < 0 || j >= N) continue;
+            col.push(j); re.push(j === i ? 2 : -1); im.push(j === i ? 0.01 : 0);
+        }
+        rowPtr[i + 1] = col.length;
+    }
+    const colIdx = Int32Array.from(col), valRe = Float64Array.from(re), valIm = Float64Array.from(im);
+    const A = { rowPtr, colIdx, valRe, valIm }, Ar = { rowPtr, colIdx, valRe, valIm: new Float64Array(col.length) };
+    const B = { rowPtr: Int32Array.from({ length: N + 1 }, (_, i) => i), colIdx: Int32Array.from({ length: N }, (_, i) => i),
+        valRe: new Float64Array(N).fill(1), valIm: new Float64Array(N) };
+    const nEig = _stats ? _stats.eig.length : 0, nLin = _stats ? _stats.lin.length : 0;
+    try {
+        helpers.solveGeneralized(N, A, B, [0.5, 0], 4, 40, null, 0);
+        helpers.solveGeneralized(N, Ar, B, [0.5, 0], 4, 40, null, 0);
+    } catch { /* a warm-up failure costs speed only */ }
+    if (_stats) { _stats.eig.length = nEig; _stats.lin.length = nLin; }
+}
+
 // ==================== Shared geometric / quadrature constants ====================
 
 // 3-point Gauss-Legendre rule on [0,1] (for edge / line-contour integrals).
