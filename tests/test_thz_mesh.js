@@ -84,7 +84,7 @@ async function modes(opts, f, extra) {
 // T3
 {
     console.log('T3 Modes tab domain shrink');
-    const box = ms({ freq: 100e9 })._modes_domain_box();
+    const box = ms({ freq: 100e9 })._modes_domain_box(100e9);
     check('shrunken box smaller than the auto-sized domain', box && (box.x_max - box.x_min) < 0.6 * MS.trace_width * 18,
         box ? `${((box.x_max - box.x_min) * 1e3).toFixed(2)} x ${((box.y_max - box.y_min) * 1e3).toFixed(2)} mm` : 'null');
     const full = await modes({ freq: 100e9 }, 100e9, { shrinkDomain: false });
@@ -113,7 +113,7 @@ async function modes(opts, f, extra) {
 {
     console.log('T4 enclosure is never shrunk');
     const enc = ms({ freq: 100e9, enclosure_width: 2e-3, enclosure_height: 1e-3, boundaries: ['gnd', 'gnd', 'gnd', 'gnd'] });
-    check('no box for an enclosed line', enc._modes_domain_box() === null);
+    check('no box for an enclosed line', enc._modes_domain_box(100e9) === null);
 }
 
 // T5

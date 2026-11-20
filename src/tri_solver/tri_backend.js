@@ -4107,6 +4107,8 @@ export class TriBackend {
     // and plot each one's field. Natural wall BCs and no differential drive, since the
     // eigenmodes are a property of the geometry, not the excitation. A mirror-symmetric
     // line is solved on the half domain once per symmetry-plane parity.
+    // On open side walls a propagating mode that is not bound to the line gets the status
+    // 'continuum' (see _classifyLateral).
     // Returns { modes:[{idx, g2Re, g2Im, eps_eff|null, overlap, status, parity}], nconv, N, nTris },
     // parity 'even' | 'odd' on a half domain (the potential's, 'even' = magnetic wall), else null.
     // Per-mode eigenvectors are cached for getModeField(); eps_eff is -γ²/k² for
@@ -4293,6 +4295,7 @@ export class TriBackend {
         }
         if (!list.length) return { modes: [], nconv: 0 };
         list.sort((a, b) => a.g2Re - b.g2Re);
+        const lateral = this._isWG ? null : this._classifyLateral(list, abc, k2);
         this._modesState = { list, f, k2 };
         // The listed modes are those of the cross-section as drawn. Grounds that no
         // conductor or PEC wall connects float against each other here, unlike in the
@@ -4315,10 +4318,137 @@ export class TriBackend {
                 + (warnings.length ? 'With unconnected grounds the line mode leaks into the parallel-plate modes between them.'
                     : 'The line mode has coupled to higher-order modes of the cross-section.') });
         }
+        // With floating grounds the stack wave is the parallel-plate wave between them,
+        // which the warning above covers: a wider domain settles nothing.
+        const floating = warnings.some(w => w.type === 'floating-grounds');
+        if (lateral && !floating) warnings.push(...lateral.warnings);
         return {
             modes: list.map(({ vRe, vIm, fm, ovls, ...m }) => m),   // strip eigenvectors from the summary
             nconv, N: Nmax, nTris: mesh.nTris, symmetry: !!this.symmetry, warnings,
+            surface_wave_eps: lateral ? lateral.limit : null,
+            lateral_unsettled: !!(lateral && lateral.unsettled && !floating),
         };
+    }
+
+    // Strips of cross-section in front of the open side walls: from the last edge of a
+    // conductor or dielectric (x0) to the wall (x1). The cross-section does not change
+    // with x inside a strip, so every field component of a mode is a sum of
+    // exp(+-kappa x) terms there, kappa^2 = k0^2 (eps_eff - eps_w) for each wave of the
+    // layer stack with effective permittivity eps_w (surface wave, parallel-plate wave).
+    _lateralStrips(abc) {
+        const s = this.solver, d = this.domain, W = d.x_max - d.x_min, tol = 1e-9 * W;
+        const lo = this.symmetry ? 0 : d.x_min;
+        let xr = lo, xl = d.x_max;
+        for (const b of [...s.conductors, ...(s.dielectrics || [])]) {
+            for (const e of [b.x_min, b.x_max]) {
+                if (!(e > lo + tol && e < d.x_max - tol)) continue;
+                xr = Math.max(xr, e); xl = Math.min(xl, e);
+            }
+        }
+        const strips = [];
+        if (abc.right === true && d.x_max - xr > 0.05 * W) strips.push({ x0: xr, x1: d.x_max });
+        if (abc.left === true && xl - d.x_min > 0.05 * W) strips.push({ x0: xl, x1: d.x_min });
+        return strips;
+    }
+
+    // Lateral rate of a mode in a strip, 1/m: positive when the field decays toward the
+    // wall (rate kappa), negative when it oscillates (rate -kx). The field at equally
+    // spaced stations obeys u[i-1] + u[i+1] = 2 c u[i], c = cosh(kappa h) or cos(kx h),
+    // for every component and height, and c is the least-squares fit of that over the
+    // strip. Null where the mode has no field.
+    _lateralRate(m, strip) {
+        const d = this.domain, NS = 9, NY = 60;
+        const D = Math.abs(strip.x1 - strip.x0), xa = Math.min(strip.x0, strip.x1);
+        // The tenth of the strip next to the structure is left out (near field).
+        const h = 0.9 * D / NS, xs0 = strip.x1 > strip.x0 ? xa + 0.1 * D : xa;
+        const x = new Float64Array(NS), y = new Float64Array(NY);
+        for (let i = 0; i < NS; i++) x[i] = xs0 + h * (i + 0.5);
+        for (let j = 0; j < NY; j++) y[j] = d.y_min + (d.y_max - d.y_min) * (j + 0.5) / NY;
+        const g = resampleModeField(this.mesh, m.fm, m.vRe, m.vIm, d, { grid: { x, y } });
+        let num = 0, den = 0;
+        for (const [R, I] of [[g.Ex, g.ExIm], [g.Ey, g.EyIm]]) {
+            for (let j = 0; j < NY; j++) {
+                for (let i = 1; i < NS - 1; i++) {
+                    num += R[j][i] * (R[j][i - 1] + R[j][i + 1]) + I[j][i] * (I[j][i - 1] + I[j][i + 1]);
+                    den += 2 * (R[j][i] * R[j][i] + I[j][i] * I[j][i]);
+                }
+            }
+        }
+        if (!(den > 0)) return null;
+        const c = num / den;
+        return c >= 1 ? Math.acosh(c) / h : -Math.acos(Math.max(c, -1)) / h;
+    }
+
+    // Which listed modes are bound to the line, on a domain with open side walls.
+    // A bound mode decays toward the wall. One that oscillates there is a wave of the
+    // layer stack (surface wave, parallel-plate wave) travelling at an angle, cut into
+    // discrete modes by the domain width: its eps_eff is not a property of the line.
+    // Sets on each propagating mode
+    //   lateral: 'bound' | 'truncated' | 'continuum'
+    //   decay_length: 1/kappa of a decaying mode, m
+    // and the status 'continuum' on an oscillating mode no conductor drive excites. A
+    // driven one stays 'propagating': a quasi-TEM mode that leaks into the stack (GCPW
+    // without vias) is still the mode of the line.
+    // 'truncated': a decaying mode whose tail reaches the wall (kappa D < TAIL_MIN).
+    // Returns { warnings, limit, unsettled }: limit is the effective permittivity of
+    // the stack wave on this mesh, unsettled says a wider domain would change the list.
+    _classifyLateral(list, abc, k2) {
+        const strips = this._lateralStrips(abc);
+        if (!strips.length) return null;
+        // Tail energy at the wall below e^-2.4 of that at the structure.
+        const TAIL_MIN = 1.2;
+        // An oscillating mode with less phase than this across the strip can be a bound
+        // mode squeezed by the wall. The first true continuum mode has about pi.
+        const PHASE_MIN = 2;
+        const k0 = Math.sqrt(k2), mm = v => (v * 1e3).toPrecision(2);
+        const oscillating = [], truncated = [];
+        let limit = null;
+        for (const m of list) {
+            if (m.status !== 'propagating') continue;
+            let q = null, D = 0;
+            for (const st of strips) {
+                const r = this._lateralRate(m, st);
+                if (r !== null && (q === null || r < q)) { q = r; D = Math.abs(st.x1 - st.x0); }
+            }
+            if (q === null) continue;
+            // Effective permittivity of the stack wave this lateral rate implies. Below 1
+            // the decay is the static near field, faster than any wave tail.
+            const epsW = m.eps_eff - Math.sign(q) * (q / k0) ** 2;
+            const wave = epsW >= 1;
+            if (q < 0) {
+                m.lateral = 'continuum';
+                if (m.overlap < 0.5) m.status = 'continuum';
+                if (-q * D < PHASE_MIN) oscillating.push({ m, epsW });
+            } else {
+                m.decay_length = 1 / q;
+                m.lateral = wave && q * D < TAIL_MIN ? 'truncated' : 'bound';
+                if (m.lateral === 'truncated') truncated.push({ m, D });
+            }
+            // The stack wave with the largest eps_w is the limit a bound mode lies above.
+            // A fast rate is that of several waves mixed and says little about any one.
+            if (wave && Math.abs(q) * D < 4 && !(epsW <= limit)) limit = epsW;
+        }
+        // Below a slower stack wave (TE1 under TM0) a mode leaks into the faster one and
+        // is not bound however wide the domain.
+        const squeezed = oscillating.filter(o => o.epsW >= 0.9 * limit).map(o => o.m);
+        const warnings = [];
+        if (truncated.length) {
+            warnings.push({ type: 'weakly-bound', message:
+                truncated.map(({ m, D }) => `The mode at eps_eff ${m.eps_eff.toFixed(3)} is weakly bound: `
+                    + `its field decays over ${mm(m.decay_length)} mm outside the line and the open side wall is `
+                    + `${mm(D)} mm away.`).join(' ')
+                + ' The wall cuts the tail, so the eps_eff is not settled. Enable the enclosure without side '
+                + 'walls and give it a larger width.' });
+        }
+        if (squeezed.length) {
+            warnings.push({ type: 'near-surface-wave-limit', message:
+                `The mode${squeezed.length > 1 ? 's' : ''} at eps_eff ${squeezed.map(m => m.eps_eff.toFixed(3)).join(', ')} `
+                + `${squeezed.length > 1 ? 'lie' : 'lies'} just below the wave of the layer stack`
+                + (limit !== null ? ` (eps_eff ${limit.toFixed(3)})` : '')
+                + ' and may be a weakly bound mode that this domain is too narrow to hold. Enable the '
+                + 'enclosure without side walls and give it a larger width to tell.' });
+        }
+        return { warnings, limit, unsettled: truncated.length + squeezed.length > 0 };
     }
 
     // Resample the transverse E-field of the sortedIdx-th mode from the last solveModes()

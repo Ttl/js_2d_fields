@@ -1363,8 +1363,11 @@ async function runModesSolve() {
             setModesStatus('No modes converged. Try increasing the number of modes.');
         } else {
             const nProp = result.modes.filter(m => m.status === 'propagating').length;
-            setModesStatus(`${result.modes.length} converged, ${nProp} propagating (N=${result.N}, ${result.nTris} triangles).`);
-            log(`Found ${result.modes.length} modes (${nProp} propagating).`);
+            const nCont = result.modes.filter(m => m.status === 'continuum').length;
+            const cont = nCont ? `, ${nCont} continuum` : '';
+            setModesStatus(`${result.modes.length} converged, ${nProp} propagating${cont} (N=${result.N}, ${result.nTris} triangles).`);
+            log(`Found ${result.modes.length} modes (${nProp} propagating${cont}).`);
+            if (result.surface_wave_eps != null) log(`Wave of the layer stack at the open side walls: eps_eff ${result.surface_wave_eps.toFixed(3)}.`);
         }
         renderModesTable();
         // Auto-select the quasi-TEM mode (highest overlap with the static drive).
@@ -1428,7 +1431,7 @@ function renderModesTable() {
         container.innerHTML = '<p style="color:var(--text-muted); font-size:0.85em; padding:8px;">No modes to display.</p>';
         return;
     }
-    const STATUS_LABEL = { propagating: 'PROP', near_cutoff: 'evan?', evanescent: 'evan', spurious: 'spurious', nullspace: 'null' };
+    const STATUS_LABEL = { propagating: 'PROP', continuum: 'contin.', near_cutoff: 'evan?', evanescent: 'evan', spurious: 'spurious', nullspace: 'null' };
     // Symmetry-plane wall of a half-domain solve: magnetic (even) or electric (odd).
     const hasParity = modesResult.modes.some(m => m.parity);
     let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th><th>overlap</th>'
@@ -1503,7 +1506,7 @@ function plotModesField(grid, mode, idx, resetView = false) {
     const M = grid.mesh;
 
     const eeff = mode.eps_eff != null ? `, ε_eff=${mode.eps_eff.toFixed(3)}` : '';
-    const STATUS_LABEL = { propagating: 'propagating', near_cutoff: 'near cutoff (evan?)', evanescent: 'evanescent', spurious: 'spurious', nullspace: 'null-space' };
+    const STATUS_LABEL = { propagating: 'propagating', continuum: 'continuum', near_cutoff: 'near cutoff (evan?)', evanescent: 'evanescent', spurious: 'spurious', nullspace: 'null-space' };
     const title = `Mode ${idx} transverse |E| (${STATUS_LABEL[mode.status] || mode.status}${eeff})`;
     // A mode's eigenvector has an arbitrary scale, so absolute |E| is meaningless — show
     // the field normalized to its own maximum (0–1). This also keeps the colorbar tick

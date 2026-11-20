@@ -346,6 +346,8 @@ button.stop-mode:hover {
 .modes-list tr.evanescent td.status { color: #fc6; }
 .modes-list tr.near_cutoff { opacity: 0.7; }
 .modes-list tr.near_cutoff td.status { color: #fc6; }
+.modes-list tr.continuum { opacity: 0.7; }
+.modes-list tr.continuum td.status { color: #9cf; }
 .modes-list tr.spurious { opacity: 0.45; }
 .modes-list tr.spurious td.status { color: #f66; }
 .modes-list tr.nullspace { opacity: 0.45; }

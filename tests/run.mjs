@@ -76,6 +76,7 @@ const TIERS = {
         { file: 'tests/test_qs_symmetry_half_full.js', cost: 61 },
         { file: 'tests/test_modes.mjs', cost: 15 },
         { file: 'tests/test_modes_symmetry.js', cost: 90 },
+        { file: 'tests/test_modes_lateral.js', cost: 45 },
         { file: 'tests/test_plating_perside.mjs', cost: 138 },
         { file: 'tests/test_vs_ref.js', cost: 55 },
         { file: 'tests/test_vs_ref.js', env: { MESH_BACKEND: 'triangular' }, label: 'tests/test_vs_ref.js [triangular]', cost: 150 },

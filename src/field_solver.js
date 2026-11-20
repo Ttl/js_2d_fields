@@ -3454,10 +3454,16 @@ export class FieldSolver2D {
     }
 
     // Field region of an auto-sized open domain for the Modes solve: the signal
-    // cluster padded by four substrate-stack heights on the open sides, the ground
-    // side kept. Returns null when the box would not be smaller than the domain, or
-    // when the domain is user-sized (an enclosure is a physical boundary).
-    _modes_domain_box() {
+    // cluster padded on the open sides by four substrate-stack heights, and by at
+    // least a quarter of the free-space wavelength at freq, the ground side kept.
+    // The field of a quasi-TEM mode is confined to within a few stack heights only
+    // where the stack is not small against the wavelength. Below that it reaches
+    // further and a tighter box raises eps_eff (4 % at 1 GHz on a 0.2 mm substrate),
+    // while a pad that scales with the wavelength costs a fixed number of triangles.
+    // lateralScale multiplies the padding of the side walls. Returns null when the
+    // box would not be smaller than the domain, or when the domain is user-sized
+    // (an enclosure is a physical boundary).
+    _modes_domain_box(freq, lateralScale = 1) {
         if (this.enclosure_width != null || this.enclosure_height != null) return null;
         if (!this.conductors || !this.domain_width || !(this.domain_height > 0)) return null;
         const W = this.domain_width, H = this.domain_height, yBottom = this.domain_y_min;
@@ -3470,11 +3476,14 @@ export class FieldSolver2D {
             xLo = Math.min(xLo, c.x_min); xHi = Math.max(xHi, c.x_max);
         }
         if (!(yHi > yLo) || !(xHi > xLo)) return null;
-        const G = yHi - yLo, pad = 4 * G;
+        const G = yHi - yLo, pad = Math.max(4 * G, freq > 0 ? 299792458 / freq / 4 : Infinity);
+        const padX = pad * lateralScale;
         const b = (this.boundaries || ['open', 'open', 'open', 'gnd']);
+        // A widened side that nearly reaches the domain edge takes all of it.
+        const side = room => padX >= (lateralScale > 1 ? 0.8 : 1) * room ? room : padX;
         const box = {
-            x_min: b[0] === 'open' ? Math.max(-W / 2, xLo - pad) : -W / 2,
-            x_max: b[1] === 'open' ? Math.min(W / 2, xHi + pad) : W / 2,
+            x_min: b[0] === 'open' ? xLo - side(xLo + W / 2) : -W / 2,
+            x_max: b[1] === 'open' ? xHi + side(W / 2 - xHi) : W / 2,
             y_min: yBottom,
             y_max: b[2] === 'open' ? Math.min(H, yHi + pad) : H,
         };
@@ -3494,7 +3503,24 @@ export class FieldSolver2D {
         // Optional shrink of an auto-sized open domain to the field region: the modes
         // solve wavelength-resolves the whole meshed box, and the padded far field of an
         // open line costs triangles for modes of the artificial box only.
-        const domainBox = refineOpts.shrinkDomain ? this._modes_domain_box() : null;
+        // A mode that is weakly bound, or may be, needs more width than that
+        // (lateral_unsettled, see TriBackend._classifyLateral): the box is then widened
+        // and solved again, up to the width of the auto-sized domain.
+        let result = null;
+        for (let scale = 1; ; scale *= 3) {
+            const domainBox = refineOpts.shrinkDomain ? this._modes_domain_box(freq, scale) : null;
+            let r, tri;
+            try { ({ r, tri } = await this._solveModesOn(domainBox, freq, nev, onProgress, refineOpts)); }
+            catch (e) { if (result) return result; throw e; }   // wider box over the mesh budget
+            // The plotted modes are those of the returned list.
+            if (!r.error || !result) { result = r; this._modesBackend = tri; }
+            const widest = !domainBox || !(domainBox.x_max - domainBox.x_min < this.domain_width * (1 - 1e-9));
+            if (r.error || !r.lateral_unsettled || widest || refineOpts.shouldStop?.()) return result;
+        }
+    }
+
+    // solveModes on one domain box (null: the solver's domain).
+    async _solveModesOn(domainBox, freq, nev, onProgress, refineOpts) {
         // Same pre-mesh guard as solve_adaptive, evaluated at the MODES frequency and
         // ALWAYS on the triangular estimate — this solve runs the triangular backend
         // regardless of the sidebar Solver selection, so branching on this.mesh_backend
@@ -3521,8 +3547,7 @@ export class FieldSolver2D {
             gmshOptions: { 'Mesh.Algorithm': 1 }, ...meshOpts, domainBox };
         const tri = new TriBackend(ctx, this, opts);
         await tri.buildMesh(onProgress, shouldStop);   // adaptive refinement passes, emitted via onProgress
-        this._modesBackend = tri;
-        return tri.solveModes(freq, nev);
+        return { r: tri.solveModes(freq, nev), tri };
     }
 
     // Resample the sortedIdx-th mode's field from the last solveModes() for plotting.
