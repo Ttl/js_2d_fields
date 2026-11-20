@@ -5,6 +5,8 @@
 //
 //   node tests/fuzz_parallel.mjs [-j jobs] [N] [seed] [threshold%] [R-threshold%]
 //
+// --fuzzer self runs tests/fuzz_fullwave_self.js the same way (its arguments: [N] [seed]).
+//
 // Cases go to the workers one at a time, the next to whichever finishes first, since
 // the solve time of a case varies by orders of magnitude. Default jobs: cpus - 2, at
 // most one per 2 GB of memory (a worker holds its own WASM solvers). A worker that dies
@@ -12,7 +14,15 @@
 // one-sided failure. Progress goes to stderr when it is a terminal.
 import { Worker, isMainThread, parentPort, workerData } from 'worker_threads';
 import os from 'os';
-import { parseArgs, printHeader, drawCases, evaluateCase, printSummary } from './fuzz_qs_vs_fullwave.js';
+
+// Fuzzers that export parseArgs, printHeader, drawCases, evaluateCase and printSummary.
+const FUZZERS = { qs: './fuzz_qs_vs_fullwave.js', self: './fuzz_fullwave_self.js' };
+const argv = process.argv.slice(2);
+let fuzzer = isMainThread ? 'qs' : workerData.fuzzer;
+const fIdx = argv.indexOf('--fuzzer');
+if (isMainThread && fIdx >= 0) fuzzer = argv.splice(fIdx, 2)[1];
+if (!FUZZERS[fuzzer]) { console.error(`unknown fuzzer '${fuzzer}' (${Object.keys(FUZZERS).join(', ')})`); process.exit(2); }
+const { parseArgs, printHeader, drawCases, evaluateCase, printSummary } = await import(FUZZERS[fuzzer]);
 
 if (isMainThread) {
     await runMain();
@@ -24,7 +34,6 @@ if (isMainThread) {
 }
 
 async function runMain() {
-    const argv = process.argv.slice(2);
     let jobs = Math.max(1, Math.min(os.cpus().length - 2, Math.floor(os.totalmem() / 2 ** 31)));
     const jIdx = argv.findIndex(a => a === '-j' || a.startsWith('-j'));
     if (jIdx >= 0) {
@@ -67,7 +76,7 @@ async function runMain() {
     await new Promise(resolve => {
         let live = 0;
         const spawn = () => {
-            const w = new Worker(new URL(import.meta.url), { workerData: { cfg } });
+            const w = new Worker(new URL(import.meta.url), { workerData: { cfg, fuzzer } });
             let current = null, ready = false;
             live++;
             const feed = () => {

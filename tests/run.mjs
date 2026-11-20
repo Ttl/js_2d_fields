@@ -17,7 +17,7 @@
 //   fast - Quick correctness check.
 //   slow - Full check including some heavy tests.
 //   e2e  - Browser tests. Need the dev server on localhost:8731 and chromium.
-//   fuzz - QS-vs-fullwave fuzzer run.
+//   fuzz - Fuzzer runs: QS vs full-wave, interpolating sweep, full-wave self-consistency.
 import { spawn } from 'child_process';
 import os from 'os';
 
@@ -110,6 +110,7 @@ const TIERS = {
         { file: 'tests/fuzz_qs_vs_fullwave.js', args: ['6', '3', '15'], label: 'tests/fuzz_qs_vs_fullwave.js [smoke N=6 seed=3]', cost: 74 },
         { file: 'tests/fuzz_fullwave_interp.js', args: ['3', '1'], label: 'tests/fuzz_fullwave_interp.js [smoke N=3 seed=1]', cost: 176 },
         { file: 'tests/fuzz_fullwave_interp.js', args: ['4', '1'], env: { MESH_BACKEND: 'rectilinear' }, label: 'tests/fuzz_fullwave_interp.js [rectilinear smoke N=4 seed=1]', cost: 30 },
+        { file: 'tests/fuzz_fullwave_self.js', args: ['4', '3'], label: 'tests/fuzz_fullwave_self.js [smoke N=4 seed=3]', cost: 25 },
     ],
     e2e: [
         'tests/e2e_responsive.mjs',
@@ -123,6 +124,7 @@ const TIERS = {
         { file: 'tests/fuzz_qs_vs_fullwave.js', args: ['40', '1', '15'], label: 'tests/fuzz_qs_vs_fullwave.js [N=40 seed=1]', cost: 600 },
         { file: 'tests/fuzz_fullwave_interp.js', args: ['12', '1'], label: 'tests/fuzz_fullwave_interp.js [N=12 seed=1]', cost: 700 },
         { file: 'tests/fuzz_fullwave_interp.js', args: ['20', '1'], env: { MESH_BACKEND: 'rectilinear' }, label: 'tests/fuzz_fullwave_interp.js [rectilinear N=20 seed=1]', cost: 150 },
+        { file: 'tests/fuzz_fullwave_self.js', args: ['40', '1'], label: 'tests/fuzz_fullwave_self.js [N=40 seed=1]', cost: 200 },
     ],
 };
 

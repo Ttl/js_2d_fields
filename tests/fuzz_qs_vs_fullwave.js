@@ -536,6 +536,8 @@ export function buildSolver(spec, backend) {
             nx: 30, ny: 30,   // coarse initial grid (matches the app) so adaptive refinement has headroom
         };
         if (spec.use_enclosure) { o.enclosure_width = spec.enclosure_width; if (spec.use_side_gnd) o.boundaries = ['gnd', 'gnd', 'gnd', 'gnd']; }
+        // Ground thickness other than the solver default (set by fuzz_fullwave_self.js).
+        if (spec.bs_gnd_thickness) o.gnd_thickness = spec.bs_gnd_thickness;
         if (spec.use_plating) o.plating = { sigma: spec.plating_sigma, thickness: spec.plating_t, rq: spec.plating_rq ?? 0,
         top: spec.plating_top ?? true, sides: spec.plating_sides ?? true, bottom: spec.plating_bottom ?? false,
         thick_corners: spec.plating_thick_corners ?? true };
