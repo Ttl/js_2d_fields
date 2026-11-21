@@ -738,9 +738,15 @@ function fullwaveMode(ctx, mesh, fm, abc, condRect, epsMap, f, phiEps, eps_stati
         if (epsMode < 0.5 * eps_static) continue;          // drop near-cutoff / lateral-continuum modes
         if (epsMode > epsRMax * 1.01) continue;            // drop spurious super-dense modes (ε_eff > max εr)
         const vR = gaugeExpand(gauge, res.evecsRe.subarray(i * N, (i + 1) * N));
-        let dot = 0, nS = 0, nV = 0;
-        for (let k = 0; k < fm.nFreeTransverse; k++) { dot += staticSeed[k] * vR[k]; nS += staticSeed[k] ** 2; nV += vR[k] ** 2; }
-        const ovl = nS > 0 && nV > 0 ? Math.abs(dot) / Math.sqrt(nS * nV) : 0;
+        const vI = gaugeExpand(gauge, res.evecsIm.subarray(i * N, (i + 1) * N));
+        // Complex overlap: with radiating walls the eigenvector is complex with an
+        // arbitrary phase, and its real part alone changes shape with that phase.
+        let dotR = 0, dotI = 0, nS = 0, nV = 0;
+        for (let k = 0; k < fm.nFreeTransverse; k++) {
+            dotR += staticSeed[k] * vR[k]; dotI += staticSeed[k] * vI[k];
+            nS += staticSeed[k] ** 2; nV += vR[k] ** 2 + vI[k] ** 2;
+        }
+        const ovl = nS > 0 && nV > 0 ? Math.hypot(dotR, dotI) / Math.sqrt(nS * nV) : 0;
         globalThis.__TRI_DEBUG__ && console.log(`    cand ${i}: eps=${epsMode.toFixed(4)} ovl=${ovl.toFixed(3)} (shift ${epsRef.toFixed(4)})`);
         if (ovl > 0.3) cands.push({ i, eps: epsMode, ovl, vR });   // require overlap > 0.3
     }
@@ -767,7 +773,7 @@ function fullwaveMode(ctx, mesh, fm, abc, condRect, epsMap, f, phiEps, eps_stati
     // the broadside-stripline open-side case. Distinct from a clean near-degenerate pair
     // that AGREES on ε (e.g. embedded microstrip), which is harmless.
     const ambiguous = altOvl >= 0.4 && altOvl >= 0.6 * bestOvl
-        && Math.abs(altEps - bestEps) / Math.max(bestEps, 1e-9) >= 0.10;
+        && Math.abs(altEps - bestEps) / Math.max(bestEps, 1e-9) >= 0.02;
     return {
         eps: -res.evalsRe[bestIdx] / k2,
         vRe: pick.vR,
