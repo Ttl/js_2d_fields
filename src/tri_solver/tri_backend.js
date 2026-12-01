@@ -49,7 +49,7 @@ import { checkMeshQuality } from './tri_mesh.js';
 const F_STATIC_MAX = 100e6;
 import { calculate_Zrough, calculate_Zrough_layered, slabCoth, SPREAD_U_MIN, spreadBlendWeight,
     spreadWidthFloor } from '../surface_roughness.js';
-import { resampleStatic, resampleModeField, buildGridFromMesh, surfaceCurrentPoints, sampleMqsCurrent,
+import { resampleStatic, resampleModeField, buildGridFromMesh, buildLocator, surfaceCurrentPoints, sampleMqsCurrent,
     mqsSurfaceCurrent, staticFieldOnMesh, meshFieldBlock, recoverNodalModeField, modeFieldMeshBlock,
     buildTriRegions } from './resample.js';
 import { Complex } from '../complex.js';
@@ -874,26 +874,70 @@ function wgFillTand(mesh) {
     return t;
 }
 
-// Guide dimensions and the Zpv/Z_TE ratio, taken from the meshed domain so they can never
-// disagree with what was actually solved.
+// Guide interior (x in [X0, X0 + a], y in [Y0, Y0 + b]) and the Zpv/Z_TE ratio of the
+// sharp-cornered guide.
 //
 // κ = Zpv/Z_TE = 2*(extent along E)/(extent along the sinusoid) = 2*min/max, for either
 // orientation: TE10 has E along y over b and varies along x over a (κ = 2b/a). TE01 has E
 // along x over a and varies along y over b (κ = 2a/b).
-function wgGeom(condRect) {
-    const a = condRect.xmax_domain - condRect.xmin_domain;
-    const b = condRect.ymax_domain - condRect.ymin_domain;
-    return { a, b, kappa: 2 * Math.min(a, b) / Math.max(a, b) };
+function wgGeom(solver) {
+    const { a, b } = solver;
+    return { X0: -a / 2, Y0: 0, a, b, kappa: 2 * Math.min(a, b) / Math.max(a, b) };
 }
 
-// Analytic fundamental-mode field of the meshed box, for the Arnoldi seed.
+// Analytic fundamental-mode field of the sharp-cornered guide, for the Arnoldi seed.
 //   broad wall along x -> TE10, E = ŷ·sin(π(x−X0)/a)
 //   broad wall along y -> TE01, E = x̂·sin(π(y−Y0)/b)
-function wgFundamentalEfun(condRect) {
-    const X0 = condRect.xmin_domain, Y0 = condRect.ymin_domain;
-    const { a, b } = wgGeom(condRect);
+function wgFundamentalEfun(solver) {
+    const { X0, Y0, a, b } = wgGeom(solver);
     if (a >= b) return (x) => [0, Math.sin(Math.PI * (x - X0) / a)];
     return (x, y) => [Math.sin(Math.PI * (y - Y0) / b), 0];
+}
+
+// Zpv/Z_TE of a TE mode from its field: |V|^2 / integral(|E_t|^2 dA), which follows from
+// Zpv = |V|^2/(2P) and P = integral(|E_t|^2 dA)/(2 Z_TE). V is the line integral of E
+// across the guide through its centre. Both centre lines are taken and their |V|^2
+// added: on a symmetric guide E is normal to one of them, and a degenerate pair (square
+// guide) may come out of the eigensolve rotated.
+function wgKappaFromField(mesh, fm, vRe, vIm, solver) {
+    const { nodes, tris, nTris } = mesh;
+    const { X0, Y0, a, b } = wgGeom(solver);
+    // Degree-4 six-point triangle rule.
+    const A1 = 0.445948490915965, B1 = 0.108103018168070, W1 = 0.223381589678011;
+    const A2 = 0.091576213509771, B2 = 0.816847572980459, W2 = 0.109951743655322;
+    const rule = [[A1, A1, B1, W1], [A1, B1, A1, W1], [B1, A1, A1, W1],
+                  [A2, A2, B2, W2], [A2, B2, A2, W2], [B2, A2, A2, W2]];
+    let W = 0;
+    for (let t = 0; t < nTris; t++) {
+        if (fm.faceF && fm.faceF[2 * t] < 0) continue;
+        const v = [tris[3 * t], tris[3 * t + 1], tris[3 * t + 2]];
+        const x = v.map(n => nodes[2 * n]), y = v.map(n => nodes[2 * n + 1]);
+        const area = Math.abs((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])) / 2;
+        for (const [l0, l1, l2, w] of rule) {
+            const f = evalFieldsAtPoint(t, l0 * x[0] + l1 * x[1] + l2 * x[2],
+                l0 * y[0] + l1 * y[1] + l2 * y[2], mesh, fm, vRe, vIm);
+            W += w * area * (f.exr * f.exr + f.exi * f.exi + f.eyr * f.eyr + f.eyi * f.eyi);
+        }
+    }
+    const { locate } = buildLocator(mesh);
+    const M = 2048;
+    let vyr = 0, vyi = 0, vxr = 0, vxi = 0;
+    for (let i = 0; i < M; i++) {
+        const u = (i + 0.5) / M;
+        let px = X0 + a / 2, py = Y0 + u * b;
+        let t = locate(px, py);
+        if (t >= 0) {
+            const f = evalFieldsAtPoint(t, px, py, mesh, fm, vRe, vIm);
+            vyr += f.eyr * b / M; vyi += f.eyi * b / M;
+        }
+        px = X0 + u * a; py = Y0 + b / 2;
+        t = locate(px, py);
+        if (t >= 0) {
+            const f = evalFieldsAtPoint(t, px, py, mesh, fm, vRe, vIm);
+            vxr += f.exr * a / M; vxi += f.exi * a / M;
+        }
+    }
+    return W > 0 ? (vyr * vyr + vyi * vyi + vxr * vxr + vxi * vxi) / W : 0;
 }
 
 // Fundamental guided mode of an enclosed PEC cross-section at frequency f.
@@ -1952,7 +1996,7 @@ export class TriBackend {
         const f = this.wgRefFreq();
         const { abc } = modeConfig('single', false, this.symmetry, this.condRect.wallPEC);
         const fm = buildTriFreedomMap(mesh, this.condRect, abc);
-        const seed = analyticSeedDofs(mesh, fm, wgFundamentalEfun(this.condRect));
+        const seed = analyticSeedDofs(mesh, fm, wgFundamentalEfun(s));
         let wg = null;
         try {
             wg = waveguideEigen(this.ctx, mesh, fm, abc, this.condRect, mesh.epsMap, f,
@@ -1973,7 +2017,9 @@ export class TriBackend {
         // eigensolve, and it is the only thing that would notice a mesh
         // resolving the bulk field but not the wall currents.
         const beta = Math.sqrt(Math.max(-wg.g2Re, 0));
-        const { kappa } = wgGeom(this.condRect);
+        // alpha_c does not depend on the impedance normalization, so the sharp-cornered
+        // ratio serves a rounded guide too.
+        const { kappa } = wgGeom(s);
         const Zpv = beta > 0 ? kappa * 2 * Math.PI * f * MU0 / beta : 1;
         const wgState = { fm, vRe: wg.vRe, vIm: wg.vIm, projCache: {},
             lossMask: buildLossEdges(mesh, fm, this.condRect) };
@@ -2006,7 +2052,7 @@ export class TriBackend {
         const s = this.solver, mesh = this.mesh;
         const { abc } = modeConfig('single', false, this.symmetry, this.condRect.wallPEC);
         const fm = buildTriFreedomMap(mesh, this.condRect, abc);
-        const seed = analyticSeedDofs(mesh, fm, wgFundamentalEfun(this.condRect));
+        const seed = analyticSeedDofs(mesh, fm, wgFundamentalEfun(s));
         const wg = waveguideEigen(this.ctx, mesh, fm, abc, this.condRect, mesh.epsMap,
             this.wgRefFreq(), seed, s.kc_analytic);
         if (!wg) throw new Error(
@@ -2016,14 +2062,18 @@ export class TriBackend {
         // Sanity gate against the closed form. Outside it the mesh, the boundary conditions
         // or the pick went wrong, and the analytic kc is the honest fallback, unlike the
         // quasi-static eps the quasi-TEM path falls back to, which is meaningless here.
-        const gated = Math.abs(wg.kc / s.kc_analytic - 1) > 0.02;
+        // Rounded corners have no closed form (kc_analytic is an estimate there), so the
+        // solved kc stands and Zpv/Z_TE comes from the field.
+        const rounded = s.corner_radius > 0;
+        const gated = !rounded && Math.abs(wg.kc / s.kc_analytic - 1) > 0.02;
         const kc = gated ? s.kc_analytic : wg.kc;
+        const kappa = rounded ? wgKappaFromField(mesh, fm, wg.vRe, wg.vIm, s) : wgGeom(s).kappa;
 
         this._staticGrid = buildGridFromMesh(mesh, this.domain, { resolution: this.opts.resolution });
         this._plotRects = [];   // no conductors to clamp the resampler's E baseline against
         const fields = resampleModeField(mesh, fm, wg.vRe, wg.vIm, this.domain,
             { resolution: this.opts.resolution, grid: this._staticGrid });
-        this._wg = { fm, abc, seed, kc, kcRaw: wg.kc, gated,
+        this._wg = { fm, abc, seed, kc, kcRaw: wg.kc, gated, kappa,
             vRe: wg.vRe, vIm: wg.vIm, g2Re: wg.g2Re, g2Im: wg.g2Im,
             fields, projCache: {}, lossMask: buildLossEdges(mesh, fm, this.condRect) };
         // solveModes and solveAt's plotting writeback both index _static by mode name;
@@ -2072,7 +2122,9 @@ export class TriBackend {
                 'conductor loss is zero.' });
             return { alpha_c_np: 0, R_ac: 0, X_ac: 0 };
         }
-        const loss = solveConductorLoss(this.condRect.rects, f, sigma, mesh, wg.fm,
+        // No rects are passed: the wall ring of a rounded guide is a ground with no DC
+        // term, and it has no sharp corner for the corner model to correct.
+        const loss = solveConductorLoss([], f, sigma, mesh, wg.fm,
             wg.vRe, wg.vIm, -beta * beta, 0, P, Zpv, mesh.epsMap, wg.lossMask,
             projH, this.ctx.wasmSolver);
         // Surface finish: smooth-metal Rs is what solveConductorLoss assumed.
@@ -2108,7 +2160,7 @@ export class TriBackend {
         // Read the fill from the MESH so causal materials are tracked automatically.
         const er = maxEpsRe(mesh.epsMap);
         const tand = wgFillTand(mesh);
-        const { kappa } = wgGeom(this.condRect);
+        const kappa = wg.kappa;
         const fc = c0 * kc / (2 * Math.PI * Math.sqrt(er));
         const fc2 = s.fc2;
         const warn = (type, message) => this._warnOnce({ type, mode: 'single', freq: f, message });

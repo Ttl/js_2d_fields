@@ -80,6 +80,7 @@ const SWEEP_PARAM_CONFIG = {
     // Rectangular waveguide only. Same reasoning as the coax block above.
     wg_a:               { label: 'Broad Wall (a)',           inputId: 'inp_wg_a',      group: 'waveguide' },
     wg_b:               { label: 'Narrow Wall (b)',          inputId: 'inp_wg_b',      group: 'waveguide' },
+    wg_r:               { label: 'Corner Radius',            inputId: 'inp_wg_r',      group: 'waveguide' },
     wg_er:              { label: 'Permittivity',             inputId: 'inp_wg_er',     group: 'waveguide' },
     wg_tand:            { label: 'Loss Tangent',             inputId: 'inp_wg_tand',   group: 'waveguide' },
     wg_sigma:           { label: 'Conductivity',             inputId: 'inp_wg_sigma', fixedUnit: 'S/m', group: 'waveguide' },
@@ -264,6 +265,7 @@ const DEFAULT_SETTINGS = {
     // fc = 6.557 GHz, second cutoff 13.114 GHz, published band 8.2-12.4 GHz.
     wg_a: 22.86,         // mm, broad inner wall
     wg_b: 10.16,         // mm, narrow inner wall
+    wg_r: 0,             // mm, inner corner radius
     wg_er: 1.0,
     wg_tand: 0,
     wg_sigma: 5.8e7,
@@ -376,6 +378,7 @@ const SETTINGS_FIELDS = [
     // Rectangular waveguide (inner wall dimensions)
     ['wg_a', 'inp_wg_a', 'unit', 'sphl'],
     ['wg_b', 'inp_wg_b', 'unit', 'sphl'],
+    ['wg_r', 'inp_wg_r', 'unit', 'sphl'],
     ['wg_er', 'inp_wg_er', 'num', 'sphl'],
     ['wg_tand', 'inp_wg_tand', 'num', 'sphl'],
     ['wg_sigma', 'inp_wg_sigma', 'num', 'sphl'],
@@ -1779,9 +1782,11 @@ async function runSimulation() {
     for (const w of solver.openBoundaryWarnings({ clearance: false })) log(`⚠ Warning: ${w}`);
     if (solver.mode_type === 'waveguide') {
         // State the single-mode limitation and the usable band up front, every solve.
+        // With rounded corners the cutoffs known before the solve are estimates.
+        const est = solver.corner_radius > 0 ? 'about ' : '';
         log(`Rectangular waveguide: fundamental mode only ` +
-            `(cutoff ${(solver.fc / 1e9).toFixed(3)} GHz, single-mode up to ` +
-            `${(solver.fc2 / 1e9).toFixed(3)} GHz).`);
+            `(cutoff ${est}${(solver.fc / 1e9).toFixed(3)} GHz, single-mode up to ` +
+            `${est}${(solver.fc2 / 1e9).toFixed(3)} GHz).`);
         for (const w of solver.waveguideWarnings(Math.max(...frequencies))) log(`⚠ Warning: ${w}`);
     }
 
@@ -2488,6 +2493,7 @@ function bindEvents() {
                 ] : p.tl_type === 'rect_waveguide' ? [
                     `!   Broad wall a: ${(p.wg_a * 1e6).toFixed(1)} um`,
                     `!   Narrow wall b: ${(p.wg_b * 1e6).toFixed(1)} um`,
+                    `!   Corner radius: ${((p.wg_r || 0) * 1e6).toFixed(1)} um`,
                     `!   Fill permittivity: ${p.wg_er}`,
                     `!   Loss tangent: ${p.wg_tand}`,
                     `!   Wall conductivity: ${p.wg_sigma.toExponential(2)} S/m`,

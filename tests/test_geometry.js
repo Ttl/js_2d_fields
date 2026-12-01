@@ -473,6 +473,47 @@ const { trace_width: W, substrate_height: H, trace_thickness: T, gnd_thickness: 
     rejects({ tan_delta: -1e-3 }, 'a negative loss tangent');
     rejects({ height: A / 200 }, 'an aspect ratio too extreme to mesh');
     rejects({ mesh_backend: 'rectilinear' }, 'the quasi-static backend');
+    rejects({ corner_radius: -1e-4 }, 'a negative corner radius');
+    rejects({ corner_radius: 0.51 * B }, 'a corner radius above half the shorter wall');
+
+    // Rounded corners: the wall becomes one ground ring around the guide interior.
+    const R = 2e-3;
+    const rnd = new RectWaveguideSolver({ width: A, height: B, corner_radius: R });
+    const ring = rnd.conductors[0], tw = rnd.enclosure_walls.thickness;
+    check('rounded waveguide: the wall is one ground ring',
+        rnd.conductors.length === 1 && !ring.is_signal && ring.shape.type === 'ring');
+    check('rounded waveguide: the domain is the guide plus the wall on every side',
+        near(rnd.domain_width, A + 2 * tw) && near(rnd.domain_height, B + tw) && near(rnd.domain_y_min, -tw) &&
+        rnd.boundaries.every(v => v === 'gnd'));
+    const hole = ring.shape.hole, n = hole.length >> 1;
+    let area = 0, convex = true, xs = 0, x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n, k = (i + 2) % n;
+        area += (hole[2 * i] * hole[2 * j + 1] - hole[2 * j] * hole[2 * i + 1]) / 2;
+        const cr = (hole[2 * j] - hole[2 * i]) * (hole[2 * k + 1] - hole[2 * j + 1])
+                 - (hole[2 * j + 1] - hole[2 * i + 1]) * (hole[2 * k] - hole[2 * j]);
+        if (cr < -1e-15) convex = false;
+        xs += hole[2 * i];
+        x0 = Math.min(x0, hole[2 * i]); x1 = Math.max(x1, hole[2 * i]);
+        y0 = Math.min(y0, hole[2 * i + 1]); y1 = Math.max(y1, hole[2 * i + 1]);
+    }
+    check('rounded waveguide: the interior outline is convex, CCW and centred',
+        convex && area > 0 && Math.abs(xs) < 1e-12);
+    check('rounded waveguide: the interior spans a x b',
+        near(x0, -A / 2) && near(x1, A / 2) && Math.abs(y0) < 1e-15 && near(y1, B));
+    check('rounded waveguide: the interior has the area of the rounded rectangle',
+        near(area, A * B - (4 - Math.PI) * R * R, 1e-12), `${area} vs ${A * B - (4 - Math.PI) * R * R}`);
+    check('rounded waveguide: rounding raises both cutoff estimates',
+        rnd.fc > s.fc && rnd.fc < 1.03 * s.fc && rnd.fc2 > s.fc2 && rnd.fc2 < 1.03 * s.fc2);
+    // Full radius: the short walls vanish and no vertex is repeated.
+    const full = new RectWaveguideSolver({ width: A, height: B, corner_radius: B / 2 });
+    const fh = full.conductors[0].shape.hole, fn = fh.length >> 1;
+    let minSeg = Infinity;
+    for (let i = 0; i < fn; i++) {
+        const j = (i + 1) % fn;
+        minSeg = Math.min(minSeg, Math.hypot(fh[2 * j] - fh[2 * i], fh[2 * j + 1] - fh[2 * i + 1]));
+    }
+    check('rounded waveguide: full radius has no zero-length side', minSeg > 1e-6 * B, String(minSeg));
 }
 
 done();

@@ -40,7 +40,7 @@ check('S-parameter reference shows the modal label, not the box',
     ui.zRefBox === 'none' && ui.zRefModal !== 'none');
 check('per-face plating selection is hidden (one continuous wall)', ui.platingFaces === 'none');
 check('sweep parameters are the waveguide set + roughness',
-    ui.sweepOpts.join(',') === 'rq,wg_a,wg_b,wg_er,wg_tand,wg_sigma', ui.sweepOpts.join(','));
+    ui.sweepOpts.join(',') === 'rq,wg_a,wg_b,wg_r,wg_er,wg_tand,wg_sigma', ui.sweepOpts.join(','));
 
 // ---- solve a sweep that straddles the 6.557 GHz WR-90 cutoff ----
 await page.evaluate(() => {
@@ -138,6 +138,7 @@ check('the view frames the whole cross-section including the walls',
     // that, and this loop matches what they can.
     for (const [id, v] of [['inp_wg_a', '19.05 mm'],   // WR-75-ish, non-default
                            ['inp_wg_b', '9.525 mm'],
+                           ['inp_wg_r', '1.5 mm'],
                            ['inp_wg_er', '2.2'],
                            ['inp_rq', '0.8 um']]) {
         await page.evaluate(([id, v]) => {
@@ -160,6 +161,7 @@ check('the view frames the whole cross-section including the walls',
         backend: document.getElementById('mesh_backend').value,
         a: document.getElementById('inp_wg_a').value,
         b: document.getElementById('inp_wg_b').value,
+        r: document.getElementById('inp_wg_r').value,
         er: document.getElementById('inp_wg_er').value,
         rq: document.getElementById('inp_rq').value,
         interpDisabled: document.getElementById('chk_interp_sweep').disabled,
@@ -169,8 +171,20 @@ check('the view frames the whole cross-section including the walls',
         && restored.interpDisabled === true);
     check('link restores every wg_ parameter',
         parseFloat(restored.a) === 19.05 && parseFloat(restored.b) === 9.525
-        && parseFloat(restored.er) === 2.2, JSON.stringify(restored));
+        && parseFloat(restored.r) === 1.5 && parseFloat(restored.er) === 2.2, JSON.stringify(restored));
     check('link restores the shared surface roughness', parseFloat(restored.rq) === 0.8, restored.rq);
+
+    // With a corner radius the wall is a ring conductor around a rounded interior, drawn
+    // once (not also as the sharp-cornered wall ring).
+    await page.click('[data-tab="geometry"]');
+    await page.waitForTimeout(800);
+    const rounded = await page.evaluate(() => {
+        const shapes = document.getElementById('sim_canvas').layout.shapes || [];
+        const rings = shapes.filter(s => s.type === 'path' && s.fillrule === 'evenodd');
+        return { rings: rings.length, vertices: rings[0] ? rings[0].path.split('L').length : 0 };
+    });
+    check('a corner radius draws one wall ring with a rounded interior',
+        rounded.rings === 1 && rounded.vertices > 20, JSON.stringify(rounded));
 }
 
 check('no console errors', errors.length === 0, errors.join(' | '));

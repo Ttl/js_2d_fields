@@ -1,5 +1,5 @@
 import { FieldSolver2D, CONSTANTS, paramChecks, throwIfErrors } from './field_solver.js';
-import { Dielectric } from './mesher.js';
+import { Dielectric, Conductor } from './mesher.js';
 
 const C0 = CONSTANTS.C;
 
@@ -41,6 +41,12 @@ const C0 = CONSTANTS.C;
  *   Zpv     = 2*(b/a)*Z_TE
  *   a_d     = k0^2*er*tand/(2*beta)
  *   a_c     = Rs*(1 + 2*(b/a)*(fc/f)^2) / (b*eta*sqrt(1 - (fc/f)^2))     [TE10]
+ *
+ * Corner radius r > 0 rounds the four inner corners. The wall is then a ground ring
+ * (rectangular outline, rounded-rectangle hole, see roundedRectPoly) in a domain one
+ * wall thickness larger on every side, and none of the forms above is exact: the cutoff
+ * and Zpv/Z_TE come from the field solve (TriBackend._prepareWaveguide), while
+ * kc_analytic, fc and fc2 hold perturbation estimates.
  */
 class RectWaveguideSolver extends FieldSolver2D {
     constructor(options) {
@@ -52,6 +58,7 @@ class RectWaveguideSolver extends FieldSolver2D {
         // a >= b: max(a, b) picks the fundamental either way (TE10 or TE01).
         this.a = options.width;
         this.b = options.height;
+        this.corner_radius = Math.min(options.corner_radius ?? 0, options.width / 2, options.height / 2);
 
         this.epsilon_r = options.epsilon_r ?? 1.0;
         this.tan_delta = options.tan_delta ?? 0;
@@ -82,15 +89,34 @@ class RectWaveguideSolver extends FieldSolver2D {
         // kc is purely GEOMETRIC: it does not depend on er, so causal materials can move
         // eps_r across the sweep without ever invalidating it. That is what lets the
         // backend solve the eigenproblem ONCE and propagate beta(f) analytically.
+        //
+        // Rounded corners raise the cutoffs, by the cavity perturbation formula
+        //   dkc/kc = integral over the removed corners of (mu |H|^2 - eps |E|^2) / (2 W),
+        // which for a TE mode with half-period lam along one side is 4 J(lam)/(a b),
+        // J = integral of cos(2 pi u/lam) over one corner, u the distance from the wall.
+        // An estimate, within 1% of the field solve up to the full radius on a 2:1 guide
+        // and 2.5% low on a square one: it places the eigensolve and the pre-solve
+        // messages, the reported fc is the solved one.
         const L = Math.max(this.a, this.b);
-        this.kc_analytic = Math.PI / L;
+        const rc = this.corner_radius;
+        const rise = (lam) => {
+            if (!(rc > 0)) return 1;
+            const N = 200;
+            let J = 0;
+            for (let i = 0; i < N; i++) {
+                const u = (i + 0.5) / N * rc;
+                J += Math.cos(2 * Math.PI * u / lam) * (rc - Math.sqrt(rc * rc - (rc - u) * (rc - u))) * rc / N;
+            }
+            return 1 + 4 * J / (this.a * this.b);
+        };
+        this.kc_analytic = Math.PI / L * rise(L);
         this.fc = C0 * this.kc_analytic / (2 * Math.PI * Math.sqrt(this.epsilon_r));
         // Second cutoff: the fundamental is TE along the longer side L, the next mode is
         // either its second harmonic (2*pi/L) or the fundamental along the shorter side
         // (pi/S), whichever is lower. Above it the guide is over-moded and this solver
         // still reports only the fundamental.
         const S = Math.min(this.a, this.b);
-        this.kc2_analytic = Math.min(2 * Math.PI / L, Math.PI / S);
+        this.kc2_analytic = Math.min(2 * Math.PI / L * rise(L / 2), Math.PI / S * rise(S));
         this.fc2 = C0 * this.kc2_analytic / (2 * Math.PI * Math.sqrt(this.epsilon_r));
 
         // --- Backend dispatch flags ---------------------------------------------
@@ -108,27 +134,45 @@ class RectWaveguideSolver extends FieldSolver2D {
         // anyway, so there is nothing to save.
         this.allow_interp_sweep = false;
 
+        // Element size, see the sizing notes below.
+        const h = Math.min(this.a, this.b) / 12;
+
         // --- Geometry ------------------------------------------------------------
-        // Domain (tri_backend derives it as x in [-w/2, w/2], y in [-t_gnd, h]).
-        this.domain_width = this.a;
-        this.domain_height = this.b;
-        this.t_gnd = 0;
+        // Drawn wall thickness. The walls are a lossy surface impedance with no DC
+        // resistance, so the value changes no result.
+        const tWall = 0.06 * Math.min(this.a, this.b);
+        const r = this.corner_radius;
+        // Domain (tri_backend derives it as x in [-w/2, w/2], y in [-t_gnd, h]). With
+        // rounded corners it includes the wall ring.
+        const pad = r > 0 ? tWall : 0;
+        this.domain_width = this.a + 2 * pad;
+        this.domain_height = this.b + pad;
+        this.t_gnd = pad;
 
         this.dielectrics = [
             new Dielectric(-this.a / 2, 0, this.a, this.b, this.epsilon_r, this.tan_delta),
         ];
-        // No conductors: the walls are boundary conditions, not meshed bodies.
+        // Sharp corners: no conductors, the walls are boundary conditions. Rounded
+        // corners: the wall is one ground ring whose hole is the guide interior.
         this.conductors = [];
+        let inner = null;
+        if (r > 0) {
+            const x0 = -this.a / 2 - pad, x1 = this.a / 2 + pad, y0 = -pad, y1 = this.b + pad;
+            // Chords per quarter arc, about a quarter element each. The wall loss is the
+            // quantity that needs them: on a full-radius square guide (a circle) it is
+            // 0.27% high at 19 chords and 0.15% at 38, the cutoff within 0.02% at either.
+            const n = options.corner_segments ?? Math.min(48, Math.max(8, Math.ceil(2 * Math.PI * r / h)));
+            inner = roundedRectPoly(this.a, this.b, r, n);
+            this.conductors.push(new Conductor(x0, y0, x1 - x0, y1 - y0, false, 0, null, {
+                type: 'ring', poly: new Float64Array([x0, y0, x1, y0, x1, y1, x0, y1]), hole: inner,
+            }));
+        }
 
-        // COSMETIC ONLY — the walls have no physical thickness in this model (they are a
-        // lossy surface impedance on the domain boundary, contributing surface loss but no
-        // DC resistance), so nothing but the plot reads this. Without it the geometry view
-        // would show a bare rectangle of dielectric with no indication of the metal that
-        // makes it a waveguide.
-        const tWall = 0.06 * Math.min(this.a, this.b);
+        // Guide interior and wall thickness for the plot. `inner` is the interior outline
+        // when the wall is a meshed conductor, which the plot then draws as such.
         this.enclosure_walls = {
             x_min: -this.a / 2, x_max: this.a / 2, y_min: 0, y_max: this.b,
-            thickness: tWall,
+            thickness: tWall, inner,
         };
 
         // --- Plating --------------------------------------------------------------
@@ -159,8 +203,10 @@ class RectWaveguideSolver extends FieldSolver2D {
         // singularity and no polygonized curve — alpha_c is converged to five figures on
         // the coarsest mesh tried. kc is the one that moves, and it is already at 1e-4 by
         // div=12. Past that the cost roughly doubles per step for a few 1e-5 of kc.
-        const h = Math.min(this.a, this.b) / 12;
-        this.tri_mesh_hints = { hFine: h, hCoarse: h };
+        //
+        // A shaped conductor's curves are painted at occSurfScale (0.35) of hFine, so the
+        // ring keeps the wall at h with hFine scaled up by that factor.
+        this.tri_mesh_hints = { hFine: r > 0 ? h / 0.35 : h, hCoarse: h };
 
         // w/t are read by generic code (mesh sizing fallbacks, plot axis fallback).
         this.w = this.a;
@@ -211,6 +257,16 @@ class RectWaveguideSolver extends FieldSolver2D {
         nonneg(options.tan_delta, 'tan_delta');
         nonneg(options.rq, 'rq');
         if (options.sigma_cond != null) positive(options.sigma_cond, 'sigma_cond');
+        if (options.corner_radius != null) {
+            nonneg(options.corner_radius, 'corner_radius');
+            const rMax = Math.min(options.width, options.height) / 2;
+            // A hair of slack so a radius typed as exactly half the side survives the
+            // unit conversion.
+            if (isNum(options.corner_radius) && rMax > 0 && options.corner_radius > rMax * (1 + 1e-9)) {
+                errors.push(`corner_radius (${options.corner_radius}) must be at most half the ` +
+                    `shorter side (${rMax})`);
+            }
+        }
 
         throwIfErrors(errors);
     }
@@ -222,4 +278,37 @@ class RectWaveguideSolver extends FieldSolver2D {
     }
 }
 
-export { RectWaveguideSolver };
+// Outline of an a x b rectangle on x in [-a/2, a/2], y in [0, b] with corners of radius
+// r, as a convex CCW polygon (Float64Array of x, y pairs). Each quarter arc is n >= 3
+// chords. Its end vertices are the tangent points on the walls and the ones between sit
+// at the radius that gives the polygon the area of the rounded rectangle, which removes
+// the leading chord error of the cutoff (see polyRadiusForArea). The outline is exactly
+// mirror-symmetric in x and about y = b/2, and a straight side of zero length (r equal
+// to half the side) is dropped.
+function roundedRectPoly(a, b, r, n) {
+    r = Math.min(r, a / 2, b / 2);
+    n = Math.max(3, Math.round(n));
+    const cx = a / 2 - r, cy = b - r;
+    // Fan area about the arc centre: sin(dth)/2 * (2 r ri + (n - 2) ri^2) = pi r^2 / 4.
+    const dth = Math.PI / (2 * n);
+    const ri = r * (Math.sqrt(1 + (n - 2) * Math.PI / (2 * Math.sin(dth))) - 1) / (n - 2);
+    // Top-right quarter from (a/2, cy) to (cx, b).
+    const q = [];
+    for (let k = 0; k <= n; k++) {
+        const th = k * dth;
+        q.push(k === 0 ? [a / 2, cy] : k === n ? [cx, b] : [cx + ri * Math.cos(th), cy + ri * Math.sin(th)]);
+    }
+    const rev = q.slice().reverse();
+    const loop = [
+        ...rev.map(([x, y]) => [x, b - y]),     // bottom-right
+        ...q,                                   // top-right
+        ...rev.map(([x, y]) => [-x, y]),        // top-left
+        ...q.map(([x, y]) => [-x, b - y]),      // bottom-left
+    ];
+    const tol = 1e-12 * Math.max(a, b);
+    const same = (p, s) => Math.abs(p[0] - s[0]) < tol && Math.abs(p[1] - s[1]) < tol;
+    const pts = loop.filter((p, i) => !same(p, loop[(i + loop.length - 1) % loop.length]));
+    return new Float64Array(pts.flat());
+}
+
+export { RectWaveguideSolver, roundedRectPoly };

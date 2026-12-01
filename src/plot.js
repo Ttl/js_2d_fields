@@ -181,22 +181,28 @@ function conductorFillShapes(solver, maxY) {
     // with no meshed thickness, so without this the geometry view would render a bare
     // rectangle of dielectric with nothing to show it is a waveguide. Drawn as a ring
     // (outer loop + inner loop, evenodd) exactly like the coax shield.
+    // With rounded corners the wall is a ring conductor, drawn by the loop below, and
+    // w.inner is the outline of the guide interior.
     const w = solver.enclosure_walls;
+    let wallPlating = null;
     if (w) {
         const t = w.thickness;
-        out.push({
+        const innerPath = w.inner
+            ? svgShapePath({ type: 'polygon', poly: w.inner })
+            : rectLoopPath(w.x_min, w.y_min, w.x_max, w.y_max);
+        if (!w.inner) out.push({
             type: 'path',
-            path: rectLoopPath(w.x_min - t, w.y_min - t, w.x_max + t, w.y_max + t) + ' ' +
-                  rectLoopPath(w.x_min, w.y_min, w.x_max, w.y_max),
+            path: rectLoopPath(w.x_min - t, w.y_min - t, w.x_max + t, w.y_max + t) + ' ' + innerPath,
             fillrule: 'evenodd', fillcolor: FILL, line: EDGE, layer: 'above',
         });
         // Plating covers the whole inner surface (one continuous wall, no separate faces),
         // so the indicator is an outline of that surface rather than per-face lines.
+        // Pushed after the conductors so it lies on top of a ring wall.
         if (solver.plating) {
-            out.push({
-                type: 'path', path: rectLoopPath(w.x_min, w.y_min, w.x_max, w.y_max),
+            wallPlating = {
+                type: 'path', path: innerPath,
                 fillcolor: 'rgba(0,0,0,0)', line: GOLD, layer: 'above',
-            });
+            };
         }
     }
     for (const cond of (solver.conductors || [])) {
@@ -225,6 +231,7 @@ function conductorFillShapes(solver, maxY) {
             }
         }
     }
+    if (wallPlating) out.push(wallPlating);
     return out;
 }
 
@@ -699,7 +706,8 @@ function fieldMeshContourTrace(M, limits) {
 // so a skin layer or a field jump on a slanted or curved face stays sharp and smooth at
 // any zoom. Returns a layout image above the shapes of layer 'below' (the dielectric
 // fills) and under the traces (mesh overlay, contour lines), or null. bleed > 0 carries
-// the colors that many pixels into the empty pixels (the conductor holes of an |E| mesh).
+// the colors that many pixels into the empty pixels (the conductor holes of an |E| mesh),
+// but not past the bounding box of the blocks.
 // hover: the image also carries `hover`, see imageHover. erode: clears the filled pixels
 // next to an empty one, see erodePixels.
 function rasterizeDensity(blocks, xr, yr, w, h, zmin, zmax, db, bleed = 0, hover = false, erode = false) {
@@ -750,6 +758,20 @@ function rasterizeDensity(blocks, xr, yr, w, h, zmin, zmax, db, bleed = 0, hover
     }
     if (!any) return null;
     for (let pass = 0; pass < bleed; pass++) bleedPixels(px, w, h);
+    // The bleed is for the holes inside the field. Past the outline of the blocks it
+    // would show beside a conductor that ends on the domain edge (the wall ring of a
+    // rounded waveguide), so it is cut back to the pixels with their centre inside.
+    if (bleed) {
+        const box = blocks.map(blockBox).reduce((p, q) => ({
+            x0: Math.min(p.x0, q.x0), x1: Math.max(p.x1, q.x1), y0: Math.min(p.y0, q.y0), y1: Math.max(p.y1, q.y1) }));
+        const i0 = Math.ceil((box.x0 * 1000 - xr[0]) * sx - 0.5), i1 = Math.floor((box.x1 * 1000 - xr[0]) * sx - 0.5);
+        const j0 = Math.ceil((yr[1] - box.y1 * 1000) * sy - 0.5), j1 = Math.floor((yr[1] - box.y0 * 1000) * sy - 0.5);
+        for (let j = 0; j < h; j++) {
+            for (let i = 0; i < w; i++) {
+                if (i < i0 || i > i1 || j < j0 || j > j1) px[4 * (j * w + i) + 3] = 0;
+            }
+        }
+    }
     if (erode) erodePixels(px, w, h);
     ctx.putImageData(img, 0, 0);
     const im = { source: canvas.toDataURL(), xref: 'x', yref: 'y', x: xr[0], y: yr[1],

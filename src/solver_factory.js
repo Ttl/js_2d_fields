@@ -165,6 +165,7 @@ export function buildSolverFromParams(p, onError = null) {
             solver = new RectWaveguideSolver({
                 width: p.wg_a,
                 height: p.wg_b,
+                corner_radius: p.wg_r,
                 epsilon_r: p.wg_er,
                 tan_delta: p.wg_tand,
                 sigma_cond: p.wg_sigma,

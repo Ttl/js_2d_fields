@@ -292,4 +292,85 @@ console.log('\n=== b > a (fundamental is TE01) ===');
     near('Zpv matches (kappa = 2*min/max either way)', m.Zc.re, KAPPA * air.ZTE(f), 0.5);
 }
 
+// ---------------------------------------------------------------- rounded corners
+// A corner radius turns the wall into a meshed ground ring and takes kc and Zpv/Z_TE
+// from the field, so the anchors are the two limits with a closed form: r -> 0 (the
+// rectangle above) and a square guide at full radius, which is a circular guide of
+// radius R whose fundamental is TE11:
+//   kc  = p11'/R,  p11' = 1.841184
+//   a_c = Rs/(R*eta*sqrt(1-(fc/f)^2)) * ((fc/f)^2 + 1/(p11'^2 - 1))
+console.log('\n=== rounded corners ===');
+{
+    const f = 10e9;
+    const tiny = await build({ corner_radius: 10e-6 });
+    const m = await at(tiny, f);
+    check('one ground ring is the wall', tiny.conductors.length === 1 && !tiny.conductors[0].is_signal);
+    near('r -> 0: fc', m.fc, air.fc, 0.05);
+    near('r -> 0: Zpv from the field', m.Zc.re, KAPPA * air.ZTE(f), 0.1);
+    near('r -> 0: alpha_c', m.alpha_c, NP_TO_DB * air.alphaC(f), 0.3);
+
+    // Small radius: the cutoff rises by the perturbation estimate the solver carries.
+    const r2 = await build({ corner_radius: 2e-3 });
+    const raw = r2._triBackend._wg.kcRaw;
+    check('rounded: kc is the solved one', r2._triBackend._wg.gated === false && raw > kc * 1.01);
+    near('rounded: kc against the perturbation estimate', raw, r2.kc_analytic, 0.1);
+    const m2 = await at(r2, f);
+    near('rounded: eps_eff = 1 - (kc/k0)^2', m2.eps_eff, 1 - (raw / (2 * Math.PI * f / C0)) ** 2, 0.1);
+    // Rotating the rounded guide changes nothing.
+    const mt = await at(await build({ width: B, height: A, corner_radius: 2e-3 }), f);
+    near('rounded: fc of the rotated guide', mt.fc, m2.fc, 0.02);
+    near('rounded: Zpv of the rotated guide', mt.Zc.re, m2.Zc.re, 0.05);
+    near('rounded: alpha_c of the rotated guide', mt.alpha_c, m2.alpha_c, 0.1);
+}
+
+// ---------------------------------------------------------------- circular limit
+// A square guide with the corner radius at half its side IS a circular guide of radius R,
+// and its fundamental is TE11 (a degenerate pair), with p = p11' = 1.841184:
+//   kc      = p/R
+//   beta, eps_eff, Z_TE, a_d   as for the rectangle, with this kc
+//   a_c     = Rs/(R*eta*sqrt(1-(fc/f)^2)) * ((fc/f)^2 + 1/(p^2 - 1))        (Pozar 3.133)
+//   Zpv/Z_TE = |V|^2 / integral(|E_t|^2 dA),  V across the diameter along E
+//            = 8*I^2 / (pi*(p^2 - 1)*J1(p)^2),  I = integral_0^p J1(x)/x dx   (= 2.0190)
+// from E_t = z x grad(J1(kc*rho)*cos(phi)): on the diameter phi = pi/2 the field is radial,
+// J1(kc*rho)/rho, and integral(|E_t|^2) = kc^2 * integral(psi^2) with J1'(p) = 0.
+console.log('\n=== square guide at full corner radius = circular guide (TE11) ===');
+{
+    const R = 5e-3, P = 1.841184;
+    // J1(x)/x by its power series (x <= 2, converged to 1e-16 in 12 terms).
+    const j1x = (x) => { let t = 0.5, sum = 0.5; for (let k = 1; k < 12; k++) { t *= -x * x / (4 * k * (k + 1)); sum += t; } return sum; };
+    let I = 0;
+    const NI = 2000;
+    for (let i = 0; i < NI; i++) I += j1x((i + 0.5) / NI * P) * P / NI;
+    const J1p = P * j1x(P);
+    const kappaC = 8 * I * I / (Math.PI * (P * P - 1) * J1p * J1p);
+    const kcC = P / R;
+
+    for (const [er, tand] of [[1, 0], [2.1, 4e-4]]) {
+        console.log(`\n-- er = ${er}, tand = ${tand} --`);
+        const c = await build({ width: 2 * R, height: 2 * R, corner_radius: R, epsilon_r: er, tan_delta: tand });
+        const fcC = C0 * kcC / (2 * Math.PI * Math.sqrt(er)), eta = ETA0 / Math.sqrt(er);
+        near('kc from the field solve = p11\'/R', c._triBackend._wg.kcRaw, kcC, 0.05);
+        near('Zpv/Z_TE from the field', c._triBackend._wg.kappa, kappaC, 0.1);
+        for (const x of [1.15, 1.3]) {
+            const f = x * fcC, k0 = 2 * Math.PI * f / C0;
+            const beta = Math.sqrt(k0 * k0 * er - kcC * kcC), q = (fcC / f) ** 2;
+            const Rs = 1 / (SIG * Math.sqrt(2 / (2 * Math.PI * f * MU0 * SIG)));
+            const m = await at(c, f);
+            const tag = `${x} fc`;
+            near(`${tag}: fc`, m.fc, fcC, 0.05);
+            near(`${tag}: beta`, m.beta, beta, 0.2);
+            near(`${tag}: eps_eff`, m.eps_eff, er - (kcC / k0) ** 2, 0.3);
+            near(`${tag}: Z_TE`, m.Z_TE, 2 * Math.PI * f * MU0 / beta, 0.2);
+            near(`${tag}: Zc.re (= Zpv)`, m.Zc.re, kappaC * 2 * Math.PI * f * MU0 / beta, 0.3);
+            near(`${tag}: alpha_c`, m.alpha_c,
+                NP_TO_DB * Rs / (R * eta * Math.sqrt(1 - q)) * (q + 1 / (P * P - 1)), 0.5);
+            if (tand > 0) near(`${tag}: alpha_d`, m.alpha_d, NP_TO_DB * k0 * k0 * er * tand / (2 * beta), 0.3);
+        }
+        // TE11 comes as two polarizations with the same cutoff, like TE10/TE01 of the
+        // sharp-cornered square guide, so the guide counts as over-moded at any frequency.
+        check('the degenerate TE11 pair is flagged as over-moded',
+            (await warnsOf(c, 1.15 * fcC)).some(w => w.type === 'wg-overmoded'));
+    }
+}
+
 done();

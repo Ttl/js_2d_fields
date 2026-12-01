@@ -92,7 +92,7 @@ function quantileAxis(vals, lo, hi, n, forced) {
 // Bucketed point-in-triangle locator over the mesh, kept per mesh object (the nodes
 // and triangles of a mesh never change in place).
 const locatorCache = new WeakMap();
-function buildLocator(mesh) {
+export function buildLocator(mesh) {
     let loc = locatorCache.get(mesh);
     if (!loc || loc.nTris !== mesh.nTris || loc.nodes !== mesh.nodes) {
         loc = { nTris: mesh.nTris, nodes: mesh.nodes, value: makeLocator(mesh) };
