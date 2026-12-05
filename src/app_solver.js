@@ -1363,12 +1363,12 @@ async function runModesSolve() {
             setModesStatus('Solve failed: ' + result.error);
             log('Modes solve error: ' + result.error);
         } else if (!result.modes || result.modes.length === 0) {
-            setModesStatus('No modes converged. Try increasing the number of modes.');
+            setModesStatus('No propagating mode at this frequency.');
         } else {
             const nProp = result.modes.filter(m => m.status === 'propagating').length;
             const nCont = result.modes.filter(m => m.status === 'continuum').length;
             const cont = nCont ? `, ${nCont} continuum` : '';
-            setModesStatus(`${result.modes.length} converged, ${nProp} propagating${cont} (N=${result.N}, ${result.nTris} triangles).`);
+            setModesStatus(`${result.modes.length} modes, ${nProp} propagating${cont} (N=${result.N}, ${result.nTris} triangles).`);
             log(`Found ${result.modes.length} modes (${nProp} propagating${cont}).`);
             if (result.surface_wave_eps != null) log(`Wave of the layer stack at the open side walls: eps_eff ${result.surface_wave_eps.toFixed(3)}.`);
         }
@@ -1437,7 +1437,8 @@ function renderModesTable() {
     const STATUS_LABEL = { propagating: 'PROP', continuum: 'contin.', near_cutoff: 'evan?', evanescent: 'evan', spurious: 'spurious', nullspace: 'null' };
     // Symmetry-plane wall of a half-domain solve: magnetic (even) or electric (odd).
     const hasParity = modesResult.modes.some(m => m.parity);
-    let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th><th>overlap</th>'
+    let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th>'
+        + '<th title="Change of the effective permittivity over the last mesh refinement pass">&Delta; pass</th><th>overlap</th>'
         + (hasParity ? '<th title="Wall on the symmetry plane: magnetic (even) or electric (odd)">sym</th>' : '')
         + '</tr></thead><tbody>';
     modesResult.modes.forEach((m, i) => {
@@ -1447,7 +1448,7 @@ function renderModesTable() {
         // the raw eigensolve index (m.idx) is not meaningful to the user.
         html += `<tr class="${m.status}" data-idx="${i}">` +
             `<td>${i}</td><td class="status">${STATUS_LABEL[m.status] || m.status}${star}</td>` +
-            `<td>${eeff}</td><td>${m.overlap.toFixed(3)}</td>` +
+            `<td>${eeff}</td><td>${m.eps_change != null ? m.eps_change.toExponential(0) : '–'}</td><td>${m.overlap.toFixed(3)}</td>` +
             (hasParity ? `<td>${m.parity || ''}</td>` : '') + '</tr>';
     });
     html += '</tbody></table>';

@@ -3543,7 +3543,7 @@ export class FieldSolver2D {
         // Mesh.Algorithm 1 (MeshAdapt) gives the cleanest eigenmode spectrum for the mode
         // viewer (fewer spurious low-ε_eff artifacts than the default frontal-Delaunay).
         const { shouldStop = null, shrinkDomain = false, ...meshOpts } = refineOpts;
-        const opts = { ...(this.tri_opts || {}), modesFreq: freq,
+        const opts = { ...(this.tri_opts || {}), modesFreq: freq, modesNev: nev,
             gmshOptions: { 'Mesh.Algorithm': 1 }, ...meshOpts, domainBox };
         const tri = new TriBackend(ctx, this, opts);
         await tri.buildMesh(onProgress, shouldStop);   // adaptive refinement passes, emitted via onProgress

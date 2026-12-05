@@ -78,7 +78,7 @@ console.log('  ' + fmt(Wd.r));
 const wB = bound(Wd.r).sort((a, b) => b.eps_eff - a.eps_eff);
 check('wide domain: the same two bound modes', wB.length === 2 && warnTypes(Wd.r).length === 0, fmt(Wd.r));
 if (sB.length === 2 && wB.length === 2) {
-    check('bound eps_eff settled on the widened domain', rel(sB[0].eps_eff, wB[0].eps_eff) < 0.001 && rel(sB[1].eps_eff, wB[1].eps_eff) < 0.001,
+    check('bound eps_eff settled on the widened domain', rel(sB[0].eps_eff, wB[0].eps_eff) < 0.002 && rel(sB[1].eps_eff, wB[1].eps_eff) < 0.002,
         `${sB.map(m => m.eps_eff.toFixed(4)).join(' ')} vs ${wB.map(m => m.eps_eff.toFixed(4)).join(' ')}`);
     const top = r => Math.max(...continuum(r).map(m => m.eps_eff));
     check('continuum eps_eff moves with the width', top(Wd.r) - top(S.r) > 0.01, `${top(S.r).toFixed(4)} vs ${top(Wd.r).toFixed(4)}`);

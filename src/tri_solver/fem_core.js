@@ -243,7 +243,10 @@ export function createWasmHelpers(M) {
     // the factorization) until nev pairs pass its residual gate or ncvMax columns
     // are reached — needed when wanted modes sit far from the shift (mode viewer).
     // The default (0 → clamped to ncv in C++) keeps the single fixed-size pass.
-    function solveGeneralized(N, csrA, csrB, sigma, nev, ncv, initVec, ncvMax = 0) {
+    // strict: only the nearest pairs up to the first unconverged one are returned, so
+    // every eigenvalue nearer the shift than the farthest returned one is in the set
+    // (the null space at 0, which never converges, is passed over).
+    function solveGeneralized(N, csrA, csrB, sigma, nev, ncv, initVec, ncvMax = 0, strict = false) {
         const dumpPath = _dumpCall('solveGeneralized',
             { N, sigma, nev, ncv, ncvMax, hasInit: !!initVec },
             [['aRowPtr', csrA.rowPtr], ['aColIdx', csrA.colIdx], ['aValRe', csrA.valRe], ['aValIm', csrA.valIm],
@@ -262,7 +265,7 @@ export function createWasmHelpers(M) {
                 N, csrA.colIdx.length, pAr, pAc, pAre, pAim,
                 csrB.colIdx.length, pBr, pBc, pBre, pBim,
                 sigma[0], sigma[1], nev, ncv, ncvMax, pEvRe, pEvIm, pVRe, pVIm,
-                pInitRe, pInitIm
+                pInitRe, pInitIm, strict ? 1 : 0
             );
             const _st = _stats ? { N, nnz: csrA.colIdx.length, nev, ncv, sigma: sigma[0], ms: performance.now() - _t0 } : null;
             if (_st) _stats.eig.push(_st);

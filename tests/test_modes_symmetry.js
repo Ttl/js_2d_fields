@@ -51,10 +51,14 @@ async function compare(name, opts, f, nev, expected, { epsTol = 0.005, allModesT
 
     check(`${name}: half domain is the default`, H.r.symmetry === true && F.r.symmetry === false && !H.r.error && !F.r.error,
         `symmetry ${H.r.symmetry} / ${F.r.symmetry}`);
-    check(`${name}: half mesh is smaller`, H.r.nTris < 0.75 * F.r.nTris, `${H.r.nTris} vs ${F.r.nTris} triangles`);
+    // The initial meshes: the refined ones follow the number of passes each solve
+    // needed to settle every listed mode, which the two domains do not share.
+    const tH = H.s._modesBackend.initialTris, tF = F.s._modesBackend.initialTris;
+    check(`${name}: half mesh is smaller`, tH < 0.75 * tF, `${tH} vs ${tF} initial triangles`);
     check(`${name}: parity on every half-domain mode, none on the full domain`,
         H.r.modes.every(m => m.parity === 'even' || m.parity === 'odd') && F.r.modes.every(m => !m.parity));
-    check(`${name}: returns the requested number of modes`, H.r.modes.length === F.r.modes.length && H.r.modes.length === nev,
+    check(`${name}: same number of modes, at most the number asked for`,
+        H.r.modes.length === F.r.modes.length && H.r.modes.length >= 1 && H.r.modes.length <= nev,
         `${H.r.modes.length} vs ${F.r.modes.length}, asked ${nev}`);
 
     // Quasi-TEM modes: one per drive, with the parity of that drive.

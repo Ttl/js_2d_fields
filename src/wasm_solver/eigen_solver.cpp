@@ -218,7 +218,8 @@ static int solve_complex(
     int num_eigenvalues, int krylov_size, int krylov_max,
     double* out_evals_re, double* out_evals_im,
     double* out_evecs_re, double* out_evecs_im,
-    double* init_re, double* init_im
+    double* init_re, double* init_im,
+    int strict
 ) {
     int n = N;
     int nev = num_eigenvalues;
@@ -382,13 +383,17 @@ static int solve_complex(
 
         const int kmax = std::min(actual_m, 3 * nev + 8);
         int nconv = 0;
-        for (int k = 0; k < kmax && nconv < nev; k++) {
+        for (int k = 0; k < (strict ? actual_m : kmax) && nconv < nev; k++) {
             int idx = indices[k];
             Complex th = theta(idx);
 
             if (std::abs(th) < 1e-15) continue;
 
             Complex lambda = sigma + 1.0 / th;
+            // Strict: the pencil's null space at lambda = 0 never passes the gate (Ax and
+            // lambda*Bx both vanish) and a large subspace holds many copies of it. They
+            // are not unconverged modes and are passed over.
+            if (strict && std::abs(lambda) < 1e-6 * std::abs(sigma)) continue;
 
             CVector x = V.leftCols(actual_m) * Y.col(idx);
 
@@ -408,6 +413,8 @@ static int solve_complex(
                     out_evecs_im[nconv * n + j] = x(j).imag();
                 }
                 nconv++;
+            } else if (strict) {
+                break;
             }
         }
         return nconv;
@@ -509,7 +516,8 @@ static int solve_real(
     int num_eigenvalues, int krylov_size, int krylov_max,
     double* out_evals_re, double* out_evals_im,
     double* out_evecs_re, double* out_evecs_im,
-    double* init_re
+    double* init_re,
+    int strict
 ) {
     int n = N;
     int nev = num_eigenvalues;
@@ -660,11 +668,15 @@ static int solve_real(
 
         const int kmax = std::min(actual_m, 3 * nev + 8);
         int nconv = 0;
-        for (int k = 0; k < kmax && nconv < nev; k++) {
+        for (int k = 0; k < (strict ? actual_m : kmax) && nconv < nev; k++) {
             int idx = indices[k];
             Complex th = theta(idx);
             if (std::abs(th) < 1e-15) continue;
             Complex lambda = sigma_re + 1.0 / th;
+            // Strict: the pencil's null space at lambda = 0 never passes the gate (Ax and
+            // lambda*Bx both vanish) and a large subspace holds many copies of it. They
+            // are not unconverged modes and are passed over.
+            if (strict && std::abs(lambda) < 1e-6 * std::abs(sigma_re)) continue;
 
             // Ritz vector: complex combination of the real basis. A real Ritz
             // value (the common case on this real symmetric pencil, the
@@ -701,6 +713,8 @@ static int solve_real(
                     out_evecs_im[nconv * n + j] = xi(j);
                 }
                 nconv++;
+            } else if (strict) {
+                break;
             }
         }
         return nconv;
@@ -776,7 +790,8 @@ static int solve_core(
     int num_eigenvalues, int krylov_size, int krylov_max,
     double* out_evals_re, double* out_evals_im,
     double* out_evecs_re, double* out_evecs_im,
-    double* init_re, double* init_im
+    double* init_re, double* init_im,
+    int strict
 ) {
     // Fully real problem (closed PEC/PMC boundaries, lossless ε, real shift and
     // seed): run the real-arithmetic Arnoldi twin — the same iteration the
@@ -794,14 +809,14 @@ static int solve_core(
                                nnz_b, b_rowPtr, b_colIdx, b_vals_re,
                                sigma_re, num_eigenvalues, krylov_size, krylov_max,
                                out_evals_re, out_evals_im, out_evecs_re, out_evecs_im,
-                               init_re);
+                               init_re, strict);
         if (nconv > 0) return nconv;
     }
     return solve_complex(N, nnz_a, a_rowPtr, a_colIdx, a_vals_re, a_vals_im,
                          nnz_b, b_rowPtr, b_colIdx, b_vals_re, b_vals_im,
                          sigma_re, sigma_im, num_eigenvalues, krylov_size, krylov_max,
                          out_evals_re, out_evals_im, out_evecs_re, out_evecs_im,
-                         init_re, init_im);
+                         init_re, init_im, strict);
 }
 
 // Public API
@@ -810,7 +825,9 @@ extern "C" {
 // krylov_max <= krylov_size -> single fixed-size pass. Larger -> the Krylov subspace
 // doubles (reusing the factorization) until num_eigenvalues pairs pass the residual
 // gate or krylov_max columns are reached. init_re/init_im: optional start vector
-// (null for none).
+// (null for none). strict != 0: the returned pairs are the nearest Ritz pairs to the
+// shift in order, ending before the first one that fails the residual gate, so no
+// returned pair lies beyond an unconverged one (the null space at lambda = 0 aside).
 EMSCRIPTEN_KEEPALIVE
 int solve_generalized_eigen_with_init(
     int N,
@@ -822,14 +839,15 @@ int solve_generalized_eigen_with_init(
     int num_eigenvalues, int krylov_size, int krylov_max,
     double* out_evals_re, double* out_evals_im,
     double* out_evecs_re, double* out_evecs_im,
-    double* init_re, double* init_im
+    double* init_re, double* init_im,
+    int strict
 ) {
     try {
         return solve_core(N, nnz_a, a_rowPtr, a_colIdx, a_vals_re, a_vals_im,
                           nnz_b, b_rowPtr, b_colIdx, b_vals_re, b_vals_im,
                           sigma_re, sigma_im, num_eigenvalues, krylov_size, krylov_max,
                           out_evals_re, out_evals_im, out_evecs_re, out_evecs_im,
-                          init_re, init_im);
+                          init_re, init_im, strict);
     } catch (...) {
         return -9;
     }
