@@ -105,6 +105,20 @@ try {
         return out;
     });
     console.log('attenuation:', JSON.stringify(att));
+    // A click on a row of the list (a real click: the sweep plot above must not cover
+    // the list) shows that mode and makes its curve stand out.
+    const last = before.rows - 1;
+    await page.click(`#modes-list tr[data-idx="${last}"]`, { timeout: 5000 });
+    await page.waitForTimeout(1500);
+    const rowClick = await page.evaluate((k) => {
+        const plot = document.getElementById('modes-sweep-plot');
+        const wide = plot.data.filter(t => t.line.width > 2).length;
+        return { selected: document.querySelector('#modes-list tr.selected')?.dataset.idx === String(k), wide,
+            title: document.getElementById('modes-plot').layout?.title?.text || '',
+            inside: plot.querySelector('.svg-container').getBoundingClientRect().bottom <= plot.getBoundingClientRect().bottom + 1 };
+    }, last);
+    console.log('row click:', JSON.stringify(rowClick));
+    const rowOk = rowClick.selected && rowClick.wide === 1 && rowClick.inside && rowClick.title.startsWith(`Mode ${last} `);
     await page.evaluate(() => {
         const el = document.getElementById('modes-freq');
         el.value = '10 GHz';
@@ -118,7 +132,7 @@ try {
         mesh: !!document.getElementById('modes-plot')._modesMesh,
     }));
     console.log('sweep:', JSON.stringify(before), '-> 10 GHz', JSON.stringify(after));
-    sweepOk = before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps
+    sweepOk = rowOk && before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps
         && att.total && att.cond && att.diel && att.cells.every(c => parseFloat(c) > 0);
 } catch (e) { console.log('sweep failed:', e.message); }
 console.log('mode sweep plots and lists a clicked frequency:', sweepOk);

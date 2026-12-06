@@ -1559,12 +1559,17 @@ function renderModesSweepPlot() {
     const traces = modesSweep.tracks.map((t, k) => ({
         x: fG, y: yOf(t), type: 'scatter', mode: 'lines', connectgaps: false,
         name: `${k}${t.parity ? ' ' + t.parity : ''}${t.status === 'propagating' ? '' : ' (' + t.status + ')'}`,
-        line: { dash: DASH[t.status] || 'solid', width: k === selTrack ? 3 : 1.5 },
+        // The curve of the mode selected in the list stands out, the others are dimmed.
+        line: { dash: DASH[t.status] || 'solid', width: k === selTrack ? 3.5 : 1.5 },
+        opacity: selTrack == null || k === selTrack ? 1 : 0.45,
         customdata: t.eps.map(() => k),
         hovertemplate: '%{x:.4g} GHz<br>' + (isEps ? '&epsilon;<sub>eff</sub> %{y:.4f}' : '%{y:.4g} dB/m') + '<extra>mode ' + k + '</extra>',
     }));
     const fSel = fG[modesSweepIdx];
     const layout = {
+        // The height of the element: an automatic one can come out taller and cover
+        // the mode list below, which then takes no clicks.
+        height: el.clientHeight || 260,
         margin: { l: 55, r: 15, t: 10, b: 38 },
         paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
         font: { color: '#aaa' },
