@@ -49,6 +49,8 @@ let plotFieldsBusy = false, plotFieldsPending = false;
 let modesResult = null;          // last solveModes() summary { modes, nconv, ... }
 let modesSelectedIdx = -1;       // index into modesResult.modes of the plotted mode
 let modesFieldCache = new Map(); // mode index, field grid fetched from the worker
+let modesSweep = null;           // last mode sweep: { freqs, tracks, anchors, ... }
+let modesSweepIdx = 0;           // sweep point the mode list shows
 let modesSolver = null;          // INDEPENDENT solver for the Modes tab — built from the
                                  // sidebar geometry but kept separate from the main `solver`,
                                  // so solving modes never disturbs the main solve's results.
@@ -235,6 +237,10 @@ const DEFAULT_SETTINGS = {
     modes_nev: 6,
     modes_mesh_density: 8,    // bulk cells per wavelength (TriBackend wavelengthDensity)
     modes_shrink_domain: true, // mesh only the field region of an auto-sized open domain
+    modes_sweep: 0,
+    modes_sweep_start: 1,     // GHz
+    modes_sweep_stop: 20,     // GHz
+    modes_sweep_points: 101,
     // Broadside coupled stripline (display units: mm, μm)
     bs_w: 0.2,           // mm
     bs_t: 35,            // μm
@@ -353,6 +359,10 @@ const SETTINGS_FIELDS = [
     ['modes_nev', 'modes-nev', 'int', 's'],
     ['modes_mesh_density', 'modes-mesh-density', 'int', 's'],
     ['modes_shrink_domain', 'modes-shrink-domain', 'bool', 's'],
+    ['modes_sweep', 'modes-sweep', 'chk', 's'],
+    ['modes_sweep_start', 'modes-sweep-start', 'unit', 's'],
+    ['modes_sweep_stop', 'modes-sweep-stop', 'unit', 's'],
+    ['modes_sweep_points', 'modes-sweep-points', 'int', 's'],
     // Broadside coupled stripline
     ['bs_w', 'inp_bs_w', 'unit', 'sphl'],
     ['bs_t', 'inp_bs_t', 'unit', 'sphl'],
@@ -569,6 +579,7 @@ function syncCheckboxSections() {
     });
     // An enclosure is a physical boundary: the Modes tab cannot shrink it.
     document.getElementById('modes-shrink-domain').disabled = document.getElementById('chk_enclosure').checked;
+    document.getElementById('modes-sweep-params').style.display = document.getElementById('modes-sweep').checked ? 'inline-flex' : 'none';
 }
 
 /**
@@ -1273,6 +1284,8 @@ function switchTab(tabName) {
             if (modesResult) {
                 // Already solved: keep the field plot; just resize to the now-visible tab.
                 if (c.data) Plotly.Plots.resize(c);
+                const sp = document.getElementById('modes-sweep-plot');
+                if (sp && sp.data) Plotly.Plots.resize(sp);
             } else {
                 // Nothing solved yet: (re)build an independent solver from the current sidebar
                 // geometry and show a live geometry preview of the structure.
@@ -1293,9 +1306,20 @@ async function runModesSolve() {
     if (isSimulating || isSweeping || eyeBusy()) { setModesStatus('Cannot solve modes while a simulation is running.'); return; }
     flushCustomGeometryEdits();
 
-    const freq = getInputValue('modes-freq');
+    let freq = getInputValue('modes-freq');
     let nev = parseInt(document.getElementById('modes-nev').value);
-    if (!isFinite(freq) || freq <= 0) { setModesStatus('Enter a valid frequency.'); return; }
+    // A sweep solves a frequency list. Frequency then picks the point that is listed.
+    let sweepFreqs = null;
+    if (document.getElementById('modes-sweep').checked) {
+        const f0 = getInputValue('modes-sweep-start'), f1 = getInputValue('modes-sweep-stop');
+        let n = parseInt(document.getElementById('modes-sweep-points').value);
+        if (!isFinite(f0) || !isFinite(f1) || f0 <= 0 || f1 <= f0) { setModesStatus('Enter a valid sweep range.'); return; }
+        if (!isFinite(n)) n = 101;
+        n = Math.min(Math.max(n, 2), 1001);
+        document.getElementById('modes-sweep-points').value = String(n);
+        sweepFreqs = Array.from({ length: n }, (_, i) => f0 + (f1 - f0) * i / (n - 1));
+    }
+    if (!sweepFreqs && (!isFinite(freq) || freq <= 0)) { setModesStatus('Enter a valid frequency.'); return; }
     if (!isFinite(nev) || nev < 1) { nev = 1; document.getElementById('modes-nev').value = '1'; }
     nev = Math.min(nev, 30);
     let meshDensity = parseInt(document.getElementById('modes-mesh-density').value);
@@ -1319,7 +1343,9 @@ async function runModesSolve() {
     modesResult = null; modesSelectedIdx = -1;
     setModesStatus('Meshing…');
     heartbeatStart(document.getElementById('modes-status'));
-    log(`Solving ${nev} modes at ${formatValueWithUnit(freq, 'GHz')}…`);
+    log(sweepFreqs
+        ? `Sweeping modes from ${formatValueWithUnit(sweepFreqs[0], 'GHz')} to ${formatValueWithUnit(sweepFreqs[sweepFreqs.length - 1], 'GHz')}, ${sweepFreqs.length} points…`
+        : `Solving ${nev} modes at ${formatValueWithUnit(freq, 'GHz')}…`);
     // The modes solve treats open walls as radiating ABCs — same clearance concern.
     for (const w of modesSolver.openBoundaryWarnings()) log(`⚠ Warning: ${w}`);
 
@@ -1348,11 +1374,29 @@ async function runModesSolve() {
         // runs in the worker. modesFieldCache is dropped here because the
         // worker's mode grids belong to the solve that just started.
         modesFieldCache = new Map();
-        const { result } = await workerJob('modes', { params: p, freq, nev, refineOpts }, {
-            progress: (m) => { if (m.text) heartbeatPhase(m.text); },
-        });
+        const onProgress = { progress: (m) => { if (m.text) heartbeatPhase(m.text); } };
+        modesSweep = null;
+        let result;
+        if (sweepFreqs) {
+            const { result: sw } = await workerJob('modeSweep', { params: p, freqs: sweepFreqs, nev, refineOpts }, onProgress);
+            if (sw.error) result = { modes: [], error: sw.error };
+            else {
+                modesSweep = sw;
+                modesSweepIdx = nearestSweepIndex(freq);
+                ({ result } = await workerJob('modeSweepInspect', { i: modesSweepIdx }));
+                // Solve-level warnings of the sweep, with those of the listed frequency.
+                const seen = new Set((result.warnings || []).map(w => w.type));
+                result.warnings = [...(result.warnings || []), ...sw.warnings.filter(w => !seen.has(w.type))];
+                freq = sw.freqs[modesSweepIdx];
+                setModesFreq(freq);
+                log(`Mode sweep: ${sw.tracks.length} modes over ${sw.freqs.length} points from ${sw.anchors.length} full solves (N=${sw.N}, ${sw.nTris} triangles).`);
+            }
+        } else {
+            ({ result } = await workerJob('modes', { params: p, freq, nev, refineOpts }, onProgress));
+        }
         heartbeatStop();
         modesResult = result;
+        renderModesSweepPlot();
         // Record what the displayed modes were solved at, so the staleness notice can flag
         // a later geometry/frequency change.
         lastModesGeometry = solvedGeometry;
@@ -1390,6 +1434,99 @@ async function runModesSolve() {
     }
 }
 
+// Write f (Hz) to the Frequency input.
+function setModesFreq(f) {
+    document.getElementById('modes-freq').value = `${parseFloat((f * 1e-9).toPrecision(6))} GHz`;
+}
+
+// Index of the sweep point nearest f.
+function nearestSweepIndex(f) {
+    const fs = modesSweep.freqs;
+    let best = 0;
+    for (let i = 1; i < fs.length; i++) if (Math.abs(fs[i] - f) < Math.abs(fs[best] - f)) best = i;
+    return best;
+}
+
+// List the modes of the sweep at its i-th frequency and plot the field of the one
+// on the curve that was selected (keepTrack), or of the quasi-TEM mode.
+async function inspectModesSweep(i, track = null) {
+    if (!modesSweep || isSolvingModes || getGeometryHash() !== lastModesGeometry) return;
+    if (track == null && modesResult && modesResult.modes[modesSelectedIdx]) track = modesResult.modes[modesSelectedIdx].track;
+    isSolvingModes = true;
+    try {
+        const { result } = await workerJob('modeSweepInspect', { i });
+        modesFieldCache = new Map();
+        modesSweepIdx = i;
+        modesResult = result;
+        lastModesFrequency = modesSweep.freqs[i];
+        setModesFreq(lastModesFrequency);
+        renderModesSweepPlot();
+        renderModesTable();
+        if (result.error || !result.modes.length) {
+            setModesStatus(result.error ? 'Solve failed: ' + result.error : 'No propagating mode at this frequency.');
+            return;
+        }
+        const nProp = result.modes.filter(m => m.status === 'propagating').length;
+        setModesStatus(`${result.modes.length} modes, ${nProp} propagating at ${formatValueWithUnit(lastModesFrequency, 'GHz')}.`);
+        let best = result.modes.findIndex(m => m.track === track);
+        if (best < 0) {
+            let bestOvl = -1;
+            result.modes.forEach((m, k) => { if (m.overlap > bestOvl) { bestOvl = m.overlap; best = k; } });
+        }
+        isSolvingModes = false;
+        selectMode(best);
+    } catch (e) {
+        log('Mode sweep inspect failed: ' + (e.message || e));
+    } finally {
+        isSolvingModes = false;
+    }
+}
+
+// Dispersion plot of the sweep: eps_eff of every mode against frequency, with a
+// marker line at the listed frequency. Hidden without a sweep.
+function renderModesSweepPlot() {
+    const Plotly = getPlotly();
+    const el = document.getElementById('modes-sweep-plot');
+    if (!Plotly || !el) return;
+    if (!modesSweep) {
+        if (el.data) Plotly.purge(el);
+        el._clickBound = false;
+        el.style.display = 'none';
+        return;
+    }
+    el.style.display = 'block';
+    const fG = modesSweep.freqs.map(f => f * 1e-9);
+    const DASH = { continuum: 'dash', spurious: 'dot' };
+    const selTrack = modesResult && modesResult.modes[modesSelectedIdx] ? modesResult.modes[modesSelectedIdx].track : null;
+    const traces = modesSweep.tracks.map((t, k) => ({
+        x: fG, y: t.eps, type: 'scatter', mode: 'lines', connectgaps: false,
+        name: `${k}${t.parity ? ' ' + t.parity : ''}${t.status === 'propagating' ? '' : ' (' + t.status + ')'}`,
+        line: { dash: DASH[t.status] || 'solid', width: k === selTrack ? 3 : 1.5 },
+        customdata: t.eps.map(() => k),
+        hovertemplate: '%{x:.4g} GHz<br>&epsilon;<sub>eff</sub> %{y:.4f}<extra>mode ' + k + '</extra>',
+    }));
+    const fSel = fG[modesSweepIdx];
+    const layout = {
+        margin: { l: 55, r: 15, t: 10, b: 38 },
+        paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
+        font: { color: '#aaa' },
+        xaxis: { title: { text: 'Frequency (GHz)' }, gridcolor: '#333', zeroline: false },
+        yaxis: { title: { text: 'ε_eff' }, gridcolor: '#333', zeroline: false, rangemode: 'tozero' },
+        hovermode: 'closest',
+        showlegend: modesSweep.tracks.length <= 12,
+        legend: { font: { size: 10 } },
+        shapes: [{ type: 'line', xref: 'x', yref: 'paper', x0: fSel, x1: fSel, y0: 0, y1: 1, line: { color: '#f59e0b', width: 1 } }],
+    };
+    Plotly.react(el, traces, layout, { responsive: true, displayModeBar: false });
+    if (!el._clickBound) {
+        el._clickBound = true;
+        el.on('plotly_click', ev => {
+            const pt = ev.points && ev.points[0];
+            if (pt) inspectModesSweep(pt.pointIndex, pt.customdata);
+        });
+    }
+}
+
 function setModesStatus(msg) {
     const el = document.getElementById('modes-status');
     if (el) el.textContent = msg;
@@ -1416,7 +1553,8 @@ function updateModesNotice() {
     if (!notice || !noticeText) return;
     if (!modesResult || !lastModesGeometry) { notice.style.display = 'none'; return; }
     const geometryChanged = getGeometryHash() !== lastModesGeometry;
-    const freqChanged = lastModesFrequency != null && getInputValue('modes-freq') !== lastModesFrequency;
+    // A frequency inside a sweep is listed without a new solve (inspectModesSweep).
+    const freqChanged = !modesSweep && lastModesFrequency != null && getInputValue('modes-freq') !== lastModesFrequency;
     if (isSolvingModes || !(geometryChanged || freqChanged)) {
         notice.style.display = 'none';
         return;
@@ -1472,6 +1610,7 @@ async function selectMode(idx, resetView = false) {
     if (!modesResult || !modesResult.modes || !modesResult.modes[idx]) return;
     modesSelectedIdx = idx;
     highlightSelectedMode();
+    renderModesSweepPlot();
     let grid = modesFieldCache.get(idx);
     if (grid === undefined) {
         // A modes solve started while this fetch waits replaces the cache, and the
@@ -2664,8 +2803,16 @@ function bindEvents() {
     const modesFreqEl = document.getElementById('modes-freq');
     if (modesFreqEl) {
         modesFreqEl.addEventListener('input', updateModesNotice);
-        modesFreqEl.addEventListener('change', updateModesNotice);
+        modesFreqEl.addEventListener('change', () => {
+            updateModesNotice();
+            // Within a sweep the frequency picks the listed point.
+            if (modesSweep) {
+                const i = nearestSweepIndex(getInputValue('modes-freq'));
+                if (i !== modesSweepIdx) inspectModesSweep(i);
+            }
+        });
     }
+    document.getElementById('modes-sweep')?.addEventListener('change', syncCheckboxSections);
 
     // Plot options redraw the solved fields.
     const redrawFields = () => { if (solver && solver.solution_valid) draw(); };

@@ -37,6 +37,7 @@ import { buildTriFreedomMap, solveTriStatic, computeTriEnergy, refineTriMesh, re
          staticToEdgeDofs, analyticSeedDofs, assembleTriFEM, assembleTriFEMDecomposed,
          femFromDecomposition, decompositionClassEps, buildTriGauge, gaugeSeed, gaugeExpand,
          evalFieldsAtPoint } from './tri_fem.js';
+import { sweepPencil } from './mode_sweep.js';
 import { staticConductorLoss, solveConductorLoss, computeHtZZMetric,
          projectH, computePoyntingFromProjectedH, surfaceHSegments } from './conductor_loss.js';
 import { csqrt } from './fem_core.js';
@@ -3834,13 +3835,9 @@ export class TriBackend {
         if (causal) this._applyMaterials(f, true, skipFields);
     }
 
-    // Apply the Djordjevic–Sarkar causal dielectric model at frequency f (or the
-    // nominal materials when `causal` is false): rebuild the per-triangle eps/loss maps
-    // and re-solve the static field so eps_eff (below F_STATIC_MAX), the full-wave
-    // eigensolve (which reads mesh.epsMap), C, and the dielectric-loss energy W_loss
-    // all track the material model. The k2 eigensolve cache is bypassed separately in
-    // _modeAtFreq.
-    _applyMaterials(f, causal, skipFields = false) {
+    // Per-triangle permittivity and loss maps of this.mesh at f: the causal model's
+    // values, or the nominal ones.
+    _materialMapsAt(f, causal) {
         const s = this.solver;
         const fref = this.opts.causalFref ?? 1e9;
         let causalInvalid = null;
@@ -3860,7 +3857,18 @@ export class TriBackend {
             this._warnOnce({ ...causalModelWarning(causalInvalid.er, causalInvalid.td), freq: f },
                 w => w.reason === 'causal-model');
         }
-        const { epsMap, lossMap } = tagMaterials(this.mesh, causalDiel);
+        return tagMaterials(this.mesh, causalDiel);
+    }
+
+    // Apply the Djordjevic–Sarkar causal dielectric model at frequency f (or the
+    // nominal materials when `causal` is false): rebuild the per-triangle eps/loss maps
+    // and re-solve the static field so eps_eff (below F_STATIC_MAX), the full-wave
+    // eigensolve (which reads mesh.epsMap), C, and the dielectric-loss energy W_loss
+    // all track the material model. The k2 eigensolve cache is bypassed separately in
+    // _modeAtFreq.
+    _applyMaterials(f, causal, skipFields = false) {
+        const s = this.solver;
+        const { epsMap, lossMap } = this._materialMapsAt(f, causal);
         this.mesh.epsMap = epsMap; this.mesh.lossMap = lossMap;
         // A waveguide has no static solve to redo and no field to resample: kc is purely
         // geometric, so a causal shift in εr moves beta and the losses (both read the maps
@@ -4324,20 +4332,35 @@ export class TriBackend {
     solveModes(f, nev = 4) {
         if (!this.mesh) throw new Error('TriBackend: buildMesh() must be awaited before solving (mesh not built).');
         this._syncMaterials(f);
-        const s = this.solver, cr = this.condRect, mesh = this.mesh;
+        const mesh = this.mesh;
         const k2 = (2 * Math.PI * f / c0) ** 2;
-        const st0 = this._static[this.modeNames[0]];
         // The propagating modes of the cross-section, the nev with the highest eps_eff
         // when there are more (see _modesSlices). Reused from the last refinement pass
         // when that ran on this mesh and these materials.
+        let sl;
+        try { sl = this._modesSlices(mesh, f, nev, this._modesKnownFm(), this._modesFirstEps(k2)); }
+        catch (e) { return { modes: [], nconv: 0, error: String(e && e.message || e) }; }
+        return this._modesFinish(f, nev, sl, true);
+    }
+
+    // Freedom maps of the static solves by drive name, and the eps_eff the mode search
+    // starts at: the fundamental's.
+    _modesKnownFm() {
         const known = {};
         for (const m of this.modeNames) known[m] = this._static[m].fm;
-        const eFirst = this._isWG
-            ? maxEpsRe(mesh.epsMap) - this._wg.kc * this._wg.kc / k2
-            : st0.eps_eff_static;
-        let sl;
-        try { sl = this._modesSlices(mesh, f, nev, known, eFirst); }
-        catch (e) { return { modes: [], nconv: 0, error: String(e && e.message || e) }; }
+        return known;
+    }
+    _modesFirstEps(k2) {
+        return this._isWG ? maxEpsRe(this.mesh.epsMap) - this._wg.kc * this._wg.kc / k2
+            : this._static[this.modeNames[0]].eps_eff_static;
+    }
+
+    // Classified list of the modes in sl (see _modesSlices) at f, with the overlaps,
+    // the lateral classification and the warnings: the result of solveModes. The list
+    // is held for getModeField(). fresh: the modes come from a solve on this mesh (the
+    // quasi-TEM hunt and the last-pass change apply), not from a sweep.
+    _modesFinish(f, nev, sl, fresh) {
+        const s = this.solver, mesh = this.mesh, k2 = sl.k2;
         const abc = sl.abc, solves = sl.solves;
         const Nmax = Math.max(0, ...solves.map(P => P.N));
         // Overlap of a mode's transverse part with a static drive.
@@ -4374,7 +4397,7 @@ export class TriBackend {
         // modes, none of them the line's (noDrive).
         const noDrive = [];
         for (const { parity, sts, fm, N, seeds } of solves) {
-            if (this._isWG) continue;
+            if (this._isWG || !fresh) continue;
             const mine = solves.length > 1 ? list.filter(m => m.parity === parity) : list;
             sts.forEach((st, k) => {
                 const driven = m => m.status === 'propagating' && m.ovls[k] >= 0.5;
@@ -4394,7 +4417,8 @@ export class TriBackend {
         if (!list.length) return { modes: [], nconv: 0 };
         list.sort((a, b) => a.g2Re - b.g2Re);
         const nconv = list.length;
-        this._modesEpsChange(list);
+        for (const m of list) m.eps_change = null;
+        if (fresh) this._modesEpsChange(list);
         const lateral = this._isWG ? null : this._classifyLateral(list, abc, k2);
         this._modesState = { list, f, k2 };
         // The listed modes are those of the cross-section as drawn. Grounds that no
@@ -4466,18 +4490,41 @@ export class TriBackend {
         const hit = c && c.mesh === mesh && c.f === f && c.cap === cap
             && sameMap(c.epsMap, mesh.epsMap) && sameMap(c.lossMap, mesh.lossMap);
         if (hit && (quick || !c.quick)) return c.out;
-        const s = this.solver, cr = this.condRect;
+        const cr = this.condRect;
         const k2 = (2 * Math.PI * f / c0) ** 2;
+        const { abc, setups } = this._modesSetups(mesh, known);
+        const eps = lossyEpsMap(mesh), eHi = 1.01 * maxEpsRe(mesh.epsMap);
+        const spurious = this._modesSpuriousTest(mesh, abc);
+        const run = ({ parity, names, abcP, fm }) => {
+            const fem = assembleTriFEM(mesh, fm, k2, eps, abcP, cr, null);
+            const N = fem.N;
+            // Absolute ceiling (mirrors the FDM "Problem too large" guard): a clean error
+            // instead of an eigensolver heap abort.
+            if (eigenSolveBytes(N, fem) > MAX_SOLVE_BYTES)
+                throw new Error(`Problem too large for the full-wave solver (~${(eigenSolveBytes(N, fem) / 1e9).toFixed(1)} GB). Reduce Max Nodes or the domain/frequency.`);
+            const sl = sliceModes(this.ctx, fem, k2, 1e-4, eHi, eFirst * (1 + 1e-3), cap, quick ? 80 : 320);
+            const modes = sl.modes.map(m => ({ g2Re: m.g2Re, g2Im: m.g2Im, eps_eff: m.e,
+                status: spurious(m.e, fm, m.vRe, m.vIm) ? 'spurious' : 'propagating', parity, fm, vRe: m.vRe, vIm: m.vIm }));
+            return { parity, names, fm, N, modes, complete: sl.complete };
+        };
+        // A quick result is kept where it settled the whole range.
+        const solves = setups.map((su, i) => (hit && c.out.solves[i].complete) ? c.out.solves[i] : run(su));
+        const out = { abc, k2, solves };
+        this._modesCache = { mesh, epsMap: mesh.epsMap, lossMap: mesh.lossMap, f, cap, quick, out };
+        return out;
+    }
+
+    // Eigensolves of the Modes pencil on `mesh`: the wall conditions (abc) and, per solve,
+    // its parity, the drive names it holds, its wall conditions and its freedom map.
+    _modesSetups(mesh, known) {
+        const s = this.solver, cr = this.condRect;
         const w = cr.wallPEC || {};
         const abc = {};
         if (!w.left && !this.symmetry) abc.left = true;
         if (!w.right) abc.right = true;
         if (!w.top) abc.top = true;
         if (!w.bottom) abc.bottom = true;
-        const isEnclosed = !(abc.left || abc.right || abc.top || abc.bottom);
-        const eps = lossyEpsMap(mesh), eHi = 1.01 * maxEpsRe(mesh.epsMap);
-        let openMask = null;
-        const run = parity => {
+        const setups = (this.symmetry ? ['even', 'odd'] : [null]).map(parity => {
             // Drives of this solve: the even/odd statics of a pair, the single-ended
             // static for 'even' only (an odd mode of a single line is never quasi-TEM).
             const names = parity === null ? this.modeNames.slice()
@@ -4487,29 +4534,133 @@ export class TriBackend {
             if (parity === 'even') abcP.left = 'pmc';
             const fm = (names.length && known[names[0]])
                 || buildTriFreedomMap(mesh, cr, modeConfig(names[0] || 'odd', s.is_differential, this.symmetry, cr.wallPEC).abc);
-            const fem = assembleTriFEM(mesh, fm, k2, eps, abcP, cr, null);
-            const N = fem.N;
-            // Absolute ceiling (mirrors the FDM "Problem too large" guard): a clean error
-            // instead of an eigensolver heap abort.
-            if (eigenSolveBytes(N, fem) > MAX_SOLVE_BYTES)
-                throw new Error(`Problem too large for the full-wave solver (~${(eigenSolveBytes(N, fem) / 1e9).toFixed(1)} GB). Reduce Max Nodes or the domain/frequency.`);
-            const sl = sliceModes(this.ctx, fem, k2, 1e-4, eHi, eFirst * (1 + 1e-3), cap, quick ? 80 : 320);
-            const modes = sl.modes.map(m => {
-                let status = 'propagating';
-                if (m.e < 1 && !isEnclosed) {
-                    openMask ??= openRegionMask(mesh, abc);
-                    if (maskedEnergyFraction(mesh, fm, m.vRe, m.vIm, openMask) > 0.5) status = 'spurious';
-                }
-                return { g2Re: m.g2Re, g2Im: m.g2Im, eps_eff: m.e, status, parity, fm, vRe: m.vRe, vIm: m.vIm };
-            });
-            return { parity, names, fm, N, modes, complete: sl.complete };
+            return { parity, names, abcP, fm };
+        });
+        return { abc, setups };
+    }
+
+    // (eps_eff, fm, vRe, vIm) => whether the mode is radiation of the truncated domain:
+    // below the light line with most of its energy in the open region.
+    _modesSpuriousTest(mesh, abc) {
+        const isEnclosed = !(abc.left || abc.right || abc.top || abc.bottom);
+        let openMask = null;
+        return (e, fm, vRe, vIm) => {
+            if (!(e < 1) || isEnclosed) return false;
+            openMask ??= openRegionMask(mesh, abc);
+            return maskedEnergyFraction(mesh, fm, vRe, vIm, openMask) > 0.5;
         };
-        // A quick result is kept where it settled the whole range.
-        const solves = (this.symmetry ? ['even', 'odd'] : [null]).map((parity, i) =>
-            (hit && c.out.solves[i].complete) ? c.out.solves[i] : run(parity));
-        const out = { abc, k2, solves };
-        this._modesCache = { mesh, epsMap: mesh.epsMap, lossMap: mesh.lossMap, f, cap, quick, out };
-        return out;
+    }
+
+    // ---- Mode sweep -----------------------------------------------------------
+    // Propagating modes over freqs (ascending) on this mesh, which buildMesh sized and
+    // refined for the highest of them. Each eigensolve of the Modes pencil is swept on
+    // a reduced basis (sweepPencil): full solves at a few anchor frequencies only.
+    // The causal material model enters as the class permittivities at each frequency.
+    // On a domain with an open wall only the modes with eps_eff >= 1 are swept.
+    // Returns { freqs, tracks: [{ parity, status, eps: [eps_eff | null per freq] }],
+    // anchors: [f], basis, N, nTris, symmetry, warnings }. A track is one mode followed
+    // along the sweep, its status that of the mode at the highest frequency it reaches.
+    // The sweep is held for inspectSweep().
+    sweepModes(freqs, nev = 6, onStep = null) {
+        if (!this.mesh) throw new Error('TriBackend: buildMesh() must be awaited before solving (mesh not built).');
+        const mesh = this.mesh, cr = this.condRect, nf = freqs.length;
+        const causal = !!this.solver.use_causal_materials;
+        const fTop = freqs[nf - 1];
+        this._syncMaterials(fTop);
+        const { abc, setups } = this._modesSetups(mesh, this._modesKnownFm());
+        const warnings = [];
+        let classMiss = false;
+        const pencils = [];
+        // Below the light line an open domain holds its own radiation modes, a dense
+        // set that changes with every frequency and is no property of the line: the
+        // sweep of an open domain starts at eps_eff = 1.
+        const eLo = (abc.left || abc.right || abc.top || abc.bottom) ? 1 : 1e-4;
+        try {
+            for (const su of setups) {
+                const dec = assembleTriFEMDecomposed(mesh, su.fm, lossyEpsMap(mesh), su.abcP, cr, null);
+                const probe = femFromDecomposition(dec, (2 * Math.PI * fTop / c0) ** 2);
+                if (eigenSolveBytes(dec.N, probe) > MAX_SOLVE_BYTES)
+                    throw new Error(`Problem too large for the full-wave solver (~${(eigenSolveBytes(dec.N, probe) / 1e9).toFixed(1)} GB). Reduce Max Nodes or the domain/frequency.`);
+                // Two materials the causal model separates may share a class of the
+                // decomposition (equal at the highest frequency): the sweep then keeps
+                // the values of that frequency.
+                const classEpsAt = f => {
+                    if (!causal || f === fTop) return dec.classes;
+                    const ce = decompositionClassEps(dec, lossyEpsMap(this._materialMapsAt(f, true)));
+                    if (!ce) classMiss = true;
+                    return ce || dec.classes;
+                };
+                // Between the ends an anchor only sharpens modes the basis half holds:
+                // a gap with no eigenvalue near it is not worth a long solve there.
+                const anchor = (fem, k2, eHi, end) => sliceModes(this.ctx, fem, k2, eLo, eHi,
+                    this._modesFirstEps(k2) * (1 + 1e-3), nev, end ? 320 : 80).modes;
+                // The reduced pair is close to the mode: a shift beside its eigenvalue and
+                // its vector as the start converge in a small subspace.
+                const near = (fem, k2, c, seed) => {
+                    const r = this.ctx.helpers.solveGeneralized(dec.N, fem.csrA, fem.csrB,
+                        [c.g2Re * (1 + 1e-3), c.g2Im], 2, Math.min(20, dec.N - 1), seed);
+                    const out = [];
+                    for (let k = 0; r && k < r.nconv; k++)
+                        out.push({ vRe: r.evecsRe.slice(k * dec.N, (k + 1) * dec.N), vIm: r.evecsIm.slice(k * dec.N, (k + 1) * dec.N) });
+                    return out;
+                };
+                const sw = sweepPencil(this.ctx, dec, freqs, { classEpsAt, anchor, near, nFT: su.fm.nFreeTransverse, cap: nev, eLo,
+                    onStep: onStep ? st => onStep({ ...st, parity: su.parity }) : null });
+                pencils.push({ ...su, N: dec.N, sw });
+            }
+        } catch (e) { return { freqs, tracks: [], anchors: [], error: String(e && e.message || e) }; }
+        this._sweep = { freqs, nev, abc, pencils };
+        // Tracks of all pencils, and their statuses from the classified list at the
+        // highest frequency each reaches.
+        const tracks = [];
+        for (const P of pencils) {
+            P.trackBase = tracks.length;
+            for (let t = 0; t < P.sw.nTracks; t++) tracks.push({ parity: P.parity, status: 'propagating', eps: new Array(nf).fill(null), last: -1 });
+            P.sw.points.forEach((pt, i) => pt.forEach(m => {
+                const tr = tracks[P.trackBase + m.track];
+                tr.eps[i] = m.e; tr.last = i;
+            }));
+        }
+        for (const i of [...new Set(tracks.map(t => t.last))].filter(i => i >= 0)) {
+            const r = this.inspectSweep(i);
+            for (const m of r.modes || []) {
+                if (m.track != null && tracks[m.track].last === i) tracks[m.track].status = m.status;
+            }
+            if (i === nf - 1) warnings.push(...(r.warnings || []));
+        }
+        if (pencils.some(P => P.sw.unresolved)) {
+            warnings.push({ type: 'sweep-unresolved', message:
+                'The mode sweep ran out of anchor solves before every mode settled: part of a curve may be missing. '
+                + 'Sweep a narrower band.' });
+        }
+        if (classMiss) {
+            warnings.push({ type: 'sweep-causal', message:
+                'The causal material model could not be followed along the sweep (two materials share their '
+                + 'values at the highest frequency): the permittivities of that frequency are used throughout.' });
+        }
+        const anchors = [...new Set(pencils.flatMap(P => P.sw.anchors))].sort((a, b) => a - b).map(i => freqs[i]);
+        return { freqs, tracks: tracks.map(({ last, ...t }) => t), anchors,
+            basis: Math.max(0, ...pencils.map(P => P.sw.basis)), N: Math.max(0, ...pencils.map(P => P.N)),
+            nTris: mesh.nTris, symmetry: !!this.symmetry, warnings };
+    }
+
+    // The modes of the last sweep at freqs[i], as solveModes returns them (each with
+    // the index `track` of its curve), held for getModeField().
+    inspectSweep(i) {
+        const sw = this._sweep;
+        if (!sw || !(i >= 0 && i < sw.freqs.length)) return { modes: [], nconv: 0, error: 'No mode sweep to inspect.' };
+        const f = sw.freqs[i], mesh = this.mesh;
+        this._syncMaterials(f);
+        const spurious = this._modesSpuriousTest(mesh, sw.abc);
+        const solves = sw.pencils.map(P => ({
+            parity: P.parity, names: P.names, fm: P.fm, N: P.N, complete: true,
+            modes: P.sw.points[i].map(m => {
+                const { vRe, vIm } = P.sw.expand(m);
+                return { g2Re: m.g2Re, g2Im: m.g2Im, eps_eff: m.e, track: P.trackBase + m.track,
+                    status: spurious(m.e, P.fm, vRe, vIm) ? 'spurious' : 'propagating', parity: P.parity, fm: P.fm, vRe, vIm };
+            }),
+        }));
+        return { ...this._modesFinish(f, sw.nev, { abc: sw.abc, k2: (2 * Math.PI * f / c0) ** 2, solves }, false), freq: f };
     }
 
     // Modes-solve part of a refinement pass: the propagating modes at the Modes frequency

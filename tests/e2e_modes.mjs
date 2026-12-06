@@ -74,5 +74,42 @@ if (nRows >= 3) {
     console.log(`row clicked before a new solve shows the new solve's field: ${cacheOk} (${n1} vs ${n2} triangles)`);
 }
 
+// Sweep: the dispersion plot appears, and a click on it lists another frequency
+// without a new solve.
+let sweepOk = false;
+await page.evaluate(() => {
+    document.getElementById('modes-sweep').click();
+    document.getElementById('modes-sweep-start').value = '5 GHz';
+    document.getElementById('modes-sweep-stop').value = '60 GHz';
+    document.getElementById('modes-sweep-points').value = '23';
+    document.getElementById('modes-freq').value = '60 GHz';
+    document.getElementById('btn-solve-modes').click();
+});
+try {
+    await page.waitForFunction(() => !document.getElementById('btn-solve-modes').disabled
+        && (document.getElementById('modes-sweep-plot').data || []).length > 0, null, { timeout: 180000 });
+    await page.waitForTimeout(1500);
+    const before = await page.evaluate(() => ({
+        curves: document.getElementById('modes-sweep-plot').data.length,
+        rows: document.querySelectorAll('#modes-list tr[data-idx]').length,
+        eps: document.querySelector('#modes-list tr.selected td:nth-child(3)')?.textContent,
+    }));
+    await page.evaluate(() => {
+        const el = document.getElementById('modes-freq');
+        el.value = '10 GHz';
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await page.waitForFunction(() => /^10 GHz/.test(document.getElementById('modes-status').textContent.split(' at ')[1] || ''), null, { timeout: 20000 });
+    await page.waitForTimeout(1500);
+    const after = await page.evaluate(() => ({
+        rows: document.querySelectorAll('#modes-list tr[data-idx]').length,
+        eps: document.querySelector('#modes-list tr.selected td:nth-child(3)')?.textContent,
+        mesh: !!document.getElementById('modes-plot')._modesMesh,
+    }));
+    console.log('sweep:', JSON.stringify(before), '-> 10 GHz', JSON.stringify(after));
+    sweepOk = before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps;
+} catch (e) { console.log('sweep failed:', e.message); }
+console.log('mode sweep plots and lists a clicked frequency:', sweepOk);
+
 printErrors(errors);
-await finish(browser, ok && nRows > 0 && hasPlot >= 1 && nSelected === 1 && (nRows <= 1 || clickOk) && cacheOk && errors.length === 0);
+await finish(browser, ok && nRows > 0 && hasPlot >= 1 && nSelected === 1 && (nRows <= 1 || clickOk) && cacheOk && sweepOk && errors.length === 0);

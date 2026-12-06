@@ -284,6 +284,19 @@ export function createWasmHelpers(M) {
             };
         });
     }
+    // Dense complex generalized eigenproblem A x = lambda B x, n*n row-major parts.
+    // sigma: [re, im] of the shift the solve inverts about, anywhere off the spectrum.
+    // Returns { count, evalsRe, evalsIm, vecRe, vecIm } (vectors one after the other).
+    function denseGeneralizedEigen(n, aRe, aIm, bRe, bIm, sigma) {
+        return withAllocs((ai, af, out) => {
+            const pEvRe = out(n), pEvIm = out(n), pVRe = out(n * n), pVIm = out(n * n);
+            const nc = M._dense_generalized_eigen(n, af(aRe), af(aIm), af(bRe), af(bIm),
+                sigma[0], sigma[1], pEvRe, pEvIm, pVRe, pVIm);
+            if (nc < 0) throw new Error(`Dense eigensolver failed (code ${nc})`);
+            return { count: nc, evalsRe: readFloat64(pEvRe, nc), evalsIm: readFloat64(pEvIm, nc),
+                vecRe: readFloat64(pVRe, nc * n), vecIm: readFloat64(pVIm, nc * n) };
+        });
+    }
     // One factorization, every RHS solved. Each RHS and solution holds N values, or
     // N real parts then N imaginary parts when complex.
     function solveMultiRhs(dumpName, N, csr, rhsArrays, complex) {
@@ -330,7 +343,7 @@ export function createWasmHelpers(M) {
             if (r.length !== 2 * N) throw new Error(`solveComplexSymmetric: RHS length ${r.length} != 2N (${2 * N})`);
         return solveMultiRhs('solveComplexSymmetric', N, csr, rhsArrays, true);
     }
-    return { allocInt32, allocFloat64, readFloat64, solveGeneralized, solveSparseMulti, solveComplexSymmetric };
+    return { allocInt32, allocFloat64, readFloat64, solveGeneralized, denseGeneralizedEigen, solveSparseMulti, solveComplexSymmetric };
 }
 
 // One small call of each eigensolver routine. V8 runs a WASM function in baseline code until

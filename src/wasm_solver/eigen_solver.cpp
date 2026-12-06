@@ -853,6 +853,55 @@ int solve_generalized_eigen_with_init(
     }
 }
 
+// Dense complex generalized eigenproblem A x = lambda B x (the reduced pencil of the
+// mode sweep), by shift-invert: the eigenpairs of (A - sigma B)^-1 B, which stays
+// defined when B is singular. a_*/b_*: n*n row-major. Writes up to n eigenvalues and
+// eigenvectors (vec_*: one vector after the other) and returns their count; the
+// pairs with lambda at infinity are left out. Negative on failure.
+EMSCRIPTEN_KEEPALIVE
+int dense_generalized_eigen(
+    int n,
+    double* a_re, double* a_im, double* b_re, double* b_im,
+    double sigma_re, double sigma_im,
+    double* out_re, double* out_im, double* vec_re, double* vec_im
+) {
+    try {
+        const Complex sigma(sigma_re, sigma_im);
+        CMatrix C(n, n), B(n, n);
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                const Complex a(a_re[i * n + j], a_im[i * n + j]);
+                B(i, j) = Complex(b_re[i * n + j], b_im[i * n + j]);
+                C(i, j) = a - sigma * B(i, j);
+            }
+        }
+        Eigen::PartialPivLU<CMatrix> lu(C);
+        CMatrix S = lu.solve(B);
+        if (!S.allFinite()) return -1;
+        Eigen::ComplexEigenSolver<CMatrix> es(S);
+        if (es.info() != Eigen::Success) return -2;
+        const CVector& theta = es.eigenvalues();
+        const CMatrix& Y = es.eigenvectors();
+        double tmax = 0;
+        for (int k = 0; k < n; k++) tmax = std::max(tmax, std::abs(theta(k)));
+        int count = 0;
+        for (int k = 0; k < n; k++) {
+            if (!(std::abs(theta(k)) > 1e-12 * tmax)) continue;
+            const Complex lambda = sigma + 1.0 / theta(k);
+            out_re[count] = lambda.real();
+            out_im[count] = lambda.imag();
+            for (int j = 0; j < n; j++) {
+                vec_re[count * n + j] = Y(j, k).real();
+                vec_im[count * n + j] = Y(j, k).imag();
+            }
+            count++;
+        }
+        return count;
+    } catch (...) {
+        return -9;
+    }
+}
+
 // Direct sparse solver: factorize once, solve for nRhs right-hand sides.
 // Uses SimplicialLDLT for symmetric matrices, falls back to SparseLU.
 // rhs_arr and x_arr are nRhs×N column-major (each RHS is contiguous N doubles).

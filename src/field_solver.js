@@ -3542,12 +3542,31 @@ export class FieldSolver2D {
         // spurious by the mesh-convergence test).
         // Mesh.Algorithm 1 (MeshAdapt) gives the cleanest eigenmode spectrum for the mode
         // viewer (fewer spurious low-ε_eff artifacts than the default frontal-Delaunay).
-        const { shouldStop = null, shrinkDomain = false, ...meshOpts } = refineOpts;
+        const { shouldStop = null, shrinkDomain = false, sweepFreqs = null, onSweepStep = null, ...meshOpts } = refineOpts;
         const opts = { ...(this.tri_opts || {}), modesFreq: freq, modesNev: nev,
             gmshOptions: { 'Mesh.Algorithm': 1 }, ...meshOpts, domainBox };
         const tri = new TriBackend(ctx, this, opts);
         await tri.buildMesh(onProgress, shouldStop);   // adaptive refinement passes, emitted via onProgress
-        return { r: tri.solveModes(freq, nev), tri };
+        return { r: sweepFreqs ? tri.sweepModes(sweepFreqs, nev, onSweepStep) : tri.solveModes(freq, nev), tri };
+    }
+
+    // ---- Mode sweep -----------------------------------------------------------
+    // Propagating modes over freqs (see TriBackend.sweepModes), on one mesh sized and
+    // refined for the highest frequency. A shrunken open domain is sized for the
+    // lowest, where the fields reach farthest. refineOpts as for solveModes, plus
+    // onSweepStep, called after each anchor solve with { anchors, basis, parity }.
+    async sweepModes(freqs, nev = 6, onProgress = null, refineOpts = {}) {
+        const fs = [...freqs].sort((a, b) => a - b);
+        const domainBox = refineOpts.shrinkDomain ? this._modes_domain_box(fs[0], 1) : null;
+        const { r, tri } = await this._solveModesOn(domainBox, fs[fs.length - 1], nev, onProgress, { ...refineOpts, sweepFreqs: fs });
+        this._modesBackend = tri;
+        return r;
+    }
+
+    // Classified modes of the last sweepModes() at its i-th frequency, as solveModes
+    // returns them: getModeField() then plots these.
+    inspectModeSweep(i) {
+        return this._modesBackend ? this._modesBackend.inspectSweep(i) : { modes: [], nconv: 0, error: 'No mode sweep to inspect.' };
     }
 
     // Resample the sortedIdx-th mode's field from the last solveModes() for plotting.

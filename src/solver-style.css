@@ -311,6 +311,11 @@ button.stop-mode:hover {
 }
 
 /* Modes Tab */
+.modes-sweep-plot {
+    flex: 0 0 260px;
+    min-height: 0;
+    border-bottom: 1px solid var(--border-color);
+}
 .modes-body {
     display: flex;
     flex: 1;

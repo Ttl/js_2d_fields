@@ -15,7 +15,9 @@
 // main to worker:
 //   { id, type: 'simulate'  , params, frequencies, opts }
 //   { id, type: 'modes'     , params, freq, nev, refineOpts }
-//   { id, type: 'modeField' , idx }          (after a 'modes' job, same worker)
+//   { id, type: 'modeSweep' , params, freqs, nev, refineOpts }
+//   { id, type: 'modeSweepInspect', i }      (after a 'modeSweep' job, same worker)
+//   { id, type: 'modeField' , idx }          (after a 'modes' or 'modeSweepInspect' job, same worker)
 //   { id, type: 'paramSweep', points, freqHz, opts }
 //   { id, type: 'plotFields', freq }         (after a 'simulate' job, same worker)
 //   { id, type: 'plotRelease', job }          (drops the solve 'plotFields' reads, if
@@ -518,6 +520,25 @@ async function jobEyeChannel({ mode, job, params, fNeed, length, interpTolerance
     return { rows, fMax: fNeed, warnings };
 }
 
+// Propagating modes over a frequency list. The modes at one of the frequencies are
+// fetched by jobModeSweepInspect, their fields by jobModeField after that.
+async function jobModeSweep({ params, freqs, nev, refineOpts }) {
+    modesSolver = makeSolver(params);
+    const result = await modesSolver.sweepModes(freqs, nev, (pp) => {
+        progress(0, `Refinement pass ${pp.iteration}/${pp.max_iterations}: ` +
+            `param err=${(isFinite(pp.param_error) ? pp.param_error : 1).toExponential(2)}, ` +
+            `${pp.n_tris || 0} triangles…`);
+        log(`Modes pass ${pp.iteration}: param error=` +
+            `${(isFinite(pp.param_error) ? pp.param_error : 1).toExponential(3)}, Tris=${pp.n_tris || 0}`);
+    }, { ...refineOpts, onSweepStep: st => progress(0, `Sweeping: ${st.anchors} full solves…`) });
+    return { result };
+}
+
+function jobModeSweepInspect({ i }) {
+    if (!modesSolver) return { result: { modes: [], error: 'No mode sweep to inspect.' } };
+    return { result: modesSolver.inspectModeSweep(i) };
+}
+
 function jobModeField({ idx }) {
     if (!modesSolver) return { grid: null };
     const g = modesSolver.getModeField(idx);
@@ -587,6 +608,8 @@ async function jobParamSweep({ points, freqHz, opts }) {
 const JOBS = {
     simulate: jobSimulate,
     modes: jobModes,
+    modeSweep: jobModeSweep,
+    modeSweepInspect: jobModeSweepInspect,
     modeField: jobModeField,
     paramSweep: jobParamSweep,
     plotFields: jobPlotFields,

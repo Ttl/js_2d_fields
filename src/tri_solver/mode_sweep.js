@@ -1,0 +1,349 @@
+// Frequency sweep of the Modes pencil on a reduced basis.
+//
+// The pencil is affine in k^2 and the per-class permittivities,
+//   A(k) = A0 + k^2 sum_c eps_c A1_c + j k0 sum_c sqrt(eps_c) Ar_c,  B(k) = B0 + k^2 sum_c eps_c B1_c
+// (assembleTriFEMDecomposed), so each real piece is projected once on a basis Q of
+// mode vectors solved at a few anchor frequencies, and a sweep point is the dense
+// eigenproblem of the projected pencil. The transverse and longitudinal parts of an
+// anchor vector, real and imaginary, enter the basis as separate vectors: the two
+// parts scale differently with frequency.
+//
+// A reduced eigenpair is a mode of the full pencil when its full-size residual is
+// small. Anchors are added where a pair is neither that nor far off (a pair the basis
+// only half holds), first on a coarse subset of the sweep, then over all of it.
+import { femFromDecomposition } from './tri_fem.js';
+
+const c0 = 299792458;
+
+// y = M x, or M^T x, for a real CSR matrix with values v on the given pattern.
+function spmv(rowPtr, colIdx, v, x, y) {
+    for (let i = 0; i < y.length; i++) {
+        let s = 0;
+        for (let p = rowPtr[i]; p < rowPtr[i + 1]; p++) s += v[p] * x[colIdx[p]];
+        y[i] = s;
+    }
+}
+function spmvT(rowPtr, colIdx, v, x, y) {
+    y.fill(0);
+    for (let i = 0; i < x.length; i++) {
+        const xi = x[i];
+        if (xi === 0) continue;
+        for (let p = rowPtr[i]; p < rowPtr[i + 1]; p++) y[colIdx[p]] += v[p] * xi;
+    }
+}
+// Complex CSR times complex vector.
+function cspmv(csr, xr, xi, yr, yi) {
+    const { rowPtr, colIdx, valRe, valIm } = csr;
+    for (let i = 0; i < yr.length; i++) {
+        let sr = 0, si = 0;
+        for (let p = rowPtr[i]; p < rowPtr[i + 1]; p++) {
+            const c = colIdx[p], ar = valRe[p], ai = valIm[p];
+            sr += ar * xr[c] - ai * xi[c];
+            si += ar * xi[c] + ai * xr[c];
+        }
+        yr[i] = sr; yi[i] = si;
+    }
+}
+const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+
+// The decomposed pencil projected on an orthonormal real basis that grows by appending.
+class ReducedPencil {
+    constructor(dec) {
+        this.dec = dec;
+        this.N = dec.N;
+        this.Q = [];
+        const nc = dec.classes.length;
+        // Pieces: { M: 'A' | 'B', v, kind: '0' | '1' | 'r', cls }.
+        this.pieces = [{ M: dec.A, v: dec.A.v0Re, kind: '0', isA: true }];
+        for (let c = 0; c < nc; c++) this.pieces.push({ M: dec.A, v: dec.A.v1[c], kind: '1', cls: c, isA: true });
+        if (dec.A.robin) {
+            const { pos, val, cls } = dec.A.robin, byCls = new Map();
+            for (let i = 0; i < pos.length; i++) {
+                if (!byCls.has(cls[i])) byCls.set(cls[i], new Float64Array(dec.A.colIdx.length));
+                byCls.get(cls[i])[pos[i]] += val[i];
+            }
+            for (const [c, v] of byCls) this.pieces.push({ M: dec.A, v, kind: 'r', cls: c, isA: true });
+        }
+        this.pieces.push({ M: dec.B, v: dec.B.v0Re, kind: '0', isA: false });
+        for (let c = 0; c < nc; c++) this.pieces.push({ M: dec.B, v: dec.B.v1[c], kind: '1', cls: c, isA: false });
+        for (const p of this.pieces) p.R = [];   // R[i][j] = q_i^T M q_j
+        // A symmetric piece (all of them on the plain pencil) needs no transpose product.
+        const x = new Float64Array(this.N), y = new Float64Array(this.N), w = new Float64Array(this.N);
+        for (let i = 0; i < this.N; i++) { x[i] = Math.sin(12.9898 * (i + 1)) ; y[i] = Math.cos(78.233 * (i + 1)); }
+        for (const p of this.pieces) {
+            spmv(p.M.rowPtr, p.M.colIdx, p.v, y, w);
+            const a = dot(x, w);
+            spmv(p.M.rowPtr, p.M.colIdx, p.v, x, w);
+            const b = dot(y, w);
+            p.sym = Math.abs(a - b) <= 1e-10 * (Math.abs(a) + Math.abs(b));
+        }
+        // Rows on which each piece times the basis is kept (S[k][j] = (M q_j)[rows[k]]),
+        // for the residual estimate of a reduced pair without its full-size vector.
+        const stride = Math.max(1, Math.floor(this.N / 1024));
+        this.rows = [];
+        for (let i = stride >> 1; i < this.N; i += stride) this.rows.push(i);
+        for (const p of this.pieces) p.S = this.rows.map(() => []);
+        this._w = new Float64Array(this.N);
+        this._wT = new Float64Array(this.N);
+    }
+
+    get n() { return this.Q.length; }
+
+    // Append v where it is not already in the span. Returns whether it was.
+    add(v) {
+        const q = Float64Array.from(v), N = this.N;
+        const n0 = Math.sqrt(dot(q, q));
+        if (!(n0 > 0)) return false;
+        for (let pass = 0; pass < 2; pass++) {
+            for (const b of this.Q) {
+                const c = dot(b, q);
+                for (let i = 0; i < N; i++) q[i] -= c * b[i];
+            }
+        }
+        const n1 = Math.sqrt(dot(q, q));
+        // Kept down to a small remainder: the residual of a mode weighs the part of
+        // its vector the basis lacks far above its norm.
+        if (!(n1 > 1e-7 * n0)) return false;
+        for (let i = 0; i < N; i++) q[i] /= n1;
+        const n = this.Q.length, w = this._w, wT = this._wT;
+        for (const p of this.pieces) {
+            spmv(p.M.rowPtr, p.M.colIdx, p.v, q, w);
+            if (!p.sym) spmvT(p.M.rowPtr, p.M.colIdx, p.v, q, wT);
+            const row = new Array(n + 1);
+            for (let j = 0; j < n; j++) {
+                const c = dot(this.Q[j], w);
+                p.R[j].push(c);
+                row[j] = p.sym ? c : dot(wT, this.Q[j]);
+            }
+            row[n] = dot(q, w);
+            p.R.push(row);
+            for (let k = 0; k < this.rows.length; k++) p.S[k].push(w[this.rows[k]]);
+        }
+        this.Q.push(q);
+        return true;
+    }
+
+    // Coefficient [re, im] of a piece at k^2 and the class permittivities.
+    coef(p, k2, classEps) {
+        if (p.kind === '0') return [1, 0];
+        if (p.kind === '1') return [k2 * classEps[p.cls].re, k2 * classEps[p.cls].im];
+        const er = p.cls >= 0 ? classEps[p.cls].re : 1;
+        return [0, Math.sqrt(k2) * (er > 0 ? Math.sqrt(er) : 1)];
+    }
+
+    // Sampled rows of A Q and B Q at k^2, complex, |rows| * n row-major: the pencil of
+    // estimate().
+    sampled(k2, classEps) {
+        const n = this.n, m = this.rows.length;
+        const out = { aRe: new Float64Array(m * n), aIm: new Float64Array(m * n), bRe: new Float64Array(m * n), bIm: new Float64Array(m * n) };
+        for (const p of this.pieces) {
+            const [cr, ci] = this.coef(p, k2, classEps);
+            const re = p.isA ? out.aRe : out.bRe, im = p.isA ? out.aIm : out.bIm;
+            for (let k = 0; k < m; k++) {
+                const row = p.S[k], o = k * n;
+                if (cr !== 0) for (let j = 0; j < n; j++) re[o + j] += cr * row[j];
+                if (ci !== 0) for (let j = 0; j < n; j++) im[o + j] += ci * row[j];
+            }
+        }
+        return out;
+    }
+
+    // Residual of the reduced pair (lambda, y) on the sampled rows, relative as the
+    // full one is: an estimate that tells a pair far from any mode at little cost.
+    estimate(sm, g2Re, g2Im, yRe, yIm) {
+        const n = this.n, m = this.rows.length;
+        let rr = 0, na = 0, nb = 0;
+        for (let k = 0; k < m; k++) {
+            const o = k * n;
+            let ar = 0, ai = 0, br = 0, bi = 0;
+            for (let j = 0; j < n; j++) {
+                const yr = yRe[j], yi = yIm[j];
+                ar += sm.aRe[o + j] * yr - sm.aIm[o + j] * yi; ai += sm.aRe[o + j] * yi + sm.aIm[o + j] * yr;
+                br += sm.bRe[o + j] * yr - sm.bIm[o + j] * yi; bi += sm.bRe[o + j] * yi + sm.bIm[o + j] * yr;
+            }
+            const dr = ar - (g2Re * br - g2Im * bi), di = ai - (g2Re * bi + g2Im * br);
+            rr += dr * dr + di * di; na += ar * ar + ai * ai; nb += br * br + bi * bi;
+        }
+        return Math.sqrt(rr) / (Math.sqrt(na) + Math.hypot(g2Re, g2Im) * Math.sqrt(nb) || 1);
+    }
+
+    // Projected A and B at k^2 and the class permittivities, n*n row-major.
+    at(k2, classEps) {
+        const n = this.n;
+        const aRe = new Float64Array(n * n), aIm = new Float64Array(n * n);
+        const bRe = new Float64Array(n * n), bIm = new Float64Array(n * n);
+        for (const p of this.pieces) {
+            const [cr, ci] = this.coef(p, k2, classEps);
+            const re = p.isA ? aRe : bRe, im = p.isA ? aIm : bIm;
+            for (let i = 0; i < n; i++) {
+                const row = p.R[i], o = i * n;
+                if (cr !== 0) for (let j = 0; j < n; j++) re[o + j] += cr * row[j];
+                if (ci !== 0) for (let j = 0; j < n; j++) im[o + j] += ci * row[j];
+            }
+        }
+        return { aRe, aIm, bRe, bIm };
+    }
+
+    // Full-size vector of reduced coordinates y (which may be shorter than the basis).
+    expand(yRe, yIm) {
+        const N = this.N, vRe = new Float64Array(N), vIm = new Float64Array(N);
+        for (let j = 0; j < yRe.length; j++) {
+            const q = this.Q[j], a = yRe[j], b = yIm[j];
+            if (a !== 0) for (let i = 0; i < N; i++) vRe[i] += a * q[i];
+            if (b !== 0) for (let i = 0; i < N; i++) vIm[i] += b * q[i];
+        }
+        return { vRe, vIm };
+    }
+}
+
+// Sweep one pencil over freqs (ascending).
+//   classEpsAt(f)          class permittivities of the decomposition at f
+//   anchor(fem, k2, eHi, end) propagating modes of the full pencil, [{ vRe, vIm }];
+//                          end: at the first or last frequency, where the set of
+//                          modes the sweep follows is fixed
+//   near(fem, k2, c, seed) the full-pencil modes nearest the reduced pair c ({ g2Re, g2Im }),
+//                          seed its real vector
+//   nFT                    number of transverse unknowns (the split of a mode vector)
+//   cap                    modes kept per frequency, highest eps_eff first
+//   eLo                    lower end of the eps_eff window swept
+// Returns { points, anchors, unresolved, expand }: points[i] the modes at freqs[i],
+// { e, g2Re, g2Im, yRe, yIm, res, track }, highest eps_eff first. track numbers a mode
+// followed along the sweep. unresolved: a half-held pair was left when the anchors ran out.
+export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, cap, eLo = 1e-4, tol = 3e-4, maxAnchors = 40, onStep = null }) {
+    const N = dec.N, nf = freqs.length;
+    const rp = new ReducedPencil(dec);
+    const HALF = 0.3;   // residual above which a reduced pair is no mode of the full pencil
+    const JUNK = 0.6;   // the same on the sampled rows, with a margin for the sampling
+    const anchors = new Map();   // point -> 1 targeted, 2 full
+    const setup = i => {
+        const f = freqs[i], k2 = (2 * Math.PI * f / c0) ** 2, classEps = classEpsAt(f);
+        const eHi = 1.01 * Math.max(1, ...classEps.map(e => e.re));
+        return { f, k2, classEps, eHi };
+    };
+    const addModes = modes => {
+        const part = new Float64Array(N);
+        for (const m of modes) {
+            for (const src of [m.vRe, m.vIm]) {
+                part.fill(0); for (let k = 0; k < nFT; k++) part[k] = src[k];
+                rp.add(part);
+                part.fill(0); for (let k = nFT; k < N; k++) part[k] = src[k];
+                rp.add(part);
+            }
+        }
+    };
+    // Full anchor: every propagating mode at freqs[i].
+    const addAnchor = i => {
+        const { k2, classEps, eHi } = setup(i);
+        anchors.set(i, 2);
+        addModes(anchor(femFromDecomposition(dec, k2, classEps), k2, eHi, i === 0 || i === nf - 1));
+        if (onStep) onStep({ anchors: anchors.size, basis: rp.n });
+    };
+    // Targeted anchor: the full-pencil modes at the half-held pairs of freqs[i] only.
+    const sharpen = (i, ev) => {
+        const { k2, classEps } = setup(i);
+        anchors.set(i, 1);
+        const fem = femFromDecomposition(dec, k2, classEps);
+        for (const c of ev) {
+            if (!(c.res > tol && c.res < HALF)) continue;
+            addModes(near(fem, k2, c, rp.expand(c.yRe, c.yIm).vRe));
+        }
+        if (onStep) onStep({ anchors: anchors.size, basis: rp.n });
+    };
+    const ax = new Float64Array(N), ay = new Float64Array(N), bx = new Float64Array(N), by = new Float64Array(N);
+    // Reduced eigenpairs in the propagating window at one frequency, with residuals.
+    const evalPoint = i => {
+        const n = rp.n;
+        if (!n) return [];
+        const { k2, classEps, eHi } = setup(i);
+        const r = rp.at(k2, classEps);
+        // Shift in the middle of the window, off the real axis the eigenvalues lie near.
+        const eig = ctx.helpers.denseGeneralizedEigen(n, r.aRe, r.aIm, r.bRe, r.bIm, [-0.5 * k2 * eHi, 0.05 * k2 * eHi]);
+        let fem = null, sm = null;
+        const out = [];
+        for (let k = 0; k < eig.count; k++) {
+            const g2Re = eig.evalsRe[k], g2Im = eig.evalsIm[k], e = -g2Re / k2;
+            if (!(e > eLo && e <= eHi)) continue;
+            const yRe = eig.vecRe.slice(k * n, (k + 1) * n), yIm = eig.vecIm.slice(k * n, (k + 1) * n);
+            // Most reduced pairs in the window are no modes at all: those are told
+            // on the sampled rows, the rest get the full residual.
+            sm ??= rp.sampled(k2, classEps);
+            if (rp.estimate(sm, g2Re, g2Im, yRe, yIm) > JUNK) continue;
+            const { vRe, vIm } = rp.expand(yRe, yIm);
+            fem ??= femFromDecomposition(dec, k2, classEps);
+            cspmv(fem.csrA, vRe, vIm, ax, ay);
+            cspmv(fem.csrB, vRe, vIm, bx, by);
+            let rr = 0, na = 0, nb = 0;
+            for (let t = 0; t < N; t++) {
+                const dr = ax[t] - (g2Re * bx[t] - g2Im * by[t]), di = ay[t] - (g2Re * by[t] + g2Im * bx[t]);
+                rr += dr * dr + di * di;
+                na += ax[t] * ax[t] + ay[t] * ay[t];
+                nb += bx[t] * bx[t] + by[t] * by[t];
+            }
+            const res = Math.sqrt(rr) / (Math.sqrt(na) + Math.hypot(g2Re, g2Im) * Math.sqrt(nb) || 1);
+            out.push({ e, g2Re, g2Im, yRe, yIm, res });
+        }
+        return out;
+    };
+    // Worst half-held pair of a point. At a full anchor the modes are in the basis and
+    // whatever else the reduced pencil returns is not a mode.
+    const halfHeld = (i, ev) => anchors.get(i) === 2 ? 0
+        : Math.max(0, ...ev.filter(c => c.res > tol && c.res < HALF).map(c => c.res));
+    const evs = new Array(nf).fill(null);
+    // Add anchors until no point of the set holds a half-held pair. The accepted pairs
+    // of a point stay valid in a grown basis: only the open points are evaluated again.
+    const settle = set => {
+        let todo = set.filter(i => !evs[i]);
+        for (;;) {
+            for (const i of todo) evs[i] = evalPoint(i);
+            let worst = 0, at = -1;
+            const open = [];
+            for (const i of set) {
+                const h = halfHeld(i, evs[i]);
+                if (h > 0) open.push(i);
+                if (h > worst) { worst = h; at = i; }
+            }
+            if (at < 0) return true;
+            if (anchors.size >= maxAnchors) return false;
+            // A targeted anchor first, a full one where that left the pair half held.
+            if (anchors.get(at) === 1) addAnchor(at); else sharpen(at, evs[at]);
+            todo = open;
+        }
+    };
+    addAnchor(nf - 1);
+    if (nf > 1) addAnchor(0);
+    // Coarse subset first: its anchors settle most of the sweep.
+    const nTrain = Math.min(nf, 16);
+    const train = [...new Set(Array.from({ length: nTrain }, (_, k) => Math.round(k * (nf - 1) / Math.max(1, nTrain - 1))))];
+    settle(train);
+    const unresolved = !settle(Array.from({ length: nf }, (_, i) => i));
+    const points = evs.map(ev => ev.filter(c => c.res <= tol).sort((a, b) => b.e - a.e).slice(0, cap));
+    // Follow each mode along the sweep by the overlap of its reduced coordinates (the
+    // basis is orthonormal and only grows, so shorter coordinates are zero-padded).
+    const overlap = (a, b) => {
+        const n = Math.min(a.yRe.length, b.yRe.length);
+        let re = 0, im = 0, na = 0, nb = 0;
+        for (let j = 0; j < n; j++) {
+            re += a.yRe[j] * b.yRe[j] + a.yIm[j] * b.yIm[j];
+            im += a.yRe[j] * b.yIm[j] - a.yIm[j] * b.yRe[j];
+        }
+        for (let j = 0; j < a.yRe.length; j++) na += a.yRe[j] ** 2 + a.yIm[j] ** 2;
+        for (let j = 0; j < b.yRe.length; j++) nb += b.yRe[j] ** 2 + b.yIm[j] ** 2;
+        return Math.hypot(re, im) / Math.sqrt(na * nb || 1);
+    };
+    let nTracks = 0, prev = [];
+    for (const pt of points) {
+        const pairs = [];
+        pt.forEach((m, a) => prev.forEach((q, b) => { const o = overlap(m, q); if (o > 0.5) pairs.push([o, a, b]); }));
+        pairs.sort((x, y) => y[0] - x[0]);
+        const usedA = new Set(), usedB = new Set();
+        for (const [, a, b] of pairs) {
+            if (usedA.has(a) || usedB.has(b)) continue;
+            usedA.add(a); usedB.add(b);
+            pt[a].track = prev[b].track;
+        }
+        for (const m of pt) if (m.track === undefined) m.track = nTracks++;
+        if (pt.length) prev = pt;
+    }
+    return { points, nTracks, anchors: [...anchors.keys()].sort((a, b) => a - b), unresolved, basis: rp.n,
+        expand: m => rp.expand(m.yRe, m.yIm) };
+}
