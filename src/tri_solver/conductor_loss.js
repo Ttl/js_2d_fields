@@ -98,11 +98,17 @@ const _pjRR = new Float64Array(8), _pjRI = new Float64Array(8);
 const _pjRzR = new Float64Array(6), _pjRzI = new Float64Array(6);
 
 // --- Galerkin projection of Ht and Hz (also used for Poynting power) ---
-// Ht: jωμ·Mt·Ht = ẑ×∇Ez + γ·(ẑ×Et)  →  Mt·Ht_s = RHS_t  (Ht_s = jωμ·Ht)
+// Ht: jωμ·Mt·Ht = γ·ẑ×(∇ez + Et)     →  Mt·Ht_s = RHS_t  (Ht_s = jωμ·Ht, ez = Ez/γ as the eigenvector holds it)
 // Hz: jωμ·Mz·Hz = curl_z(Et)          →  Mz·Hz_s = RHS_z  (Hz_s = jωμ·Hz)
 // ALL DOFs — H is not subject to PEC BCs.
 // Uses faceF from freedom map to identify conductor-interior triangles (geometry-independent).
 export function projectH(mesh, fm, vecRe, vecIm, gamma, freq, wasmSolver, cache = null) {
+    return projectHMulti(mesh, fm, [{ vRe: vecRe, vIm: vecIm, gamma }], freq, wasmSolver, cache)[0];
+}
+
+// projectH of several modes [{ vRe, vIm, gamma }] at one frequency: the mass matrices
+// are factorized once for all of them.
+export function projectHMulti(mesh, fm, modes, freq, wasmSolver, cache = null) {
     const { nodes, tris, triEdges, triSigns, nTris, nEdges, nNodes } = mesh;
     const { edgeF, faceF, nodeF, edgeNodeF } = fm;
     const omega = 2 * Math.PI * freq;
@@ -120,8 +126,6 @@ export function projectH(mesh, fm, vecRe, vecIm, gamma, freq, wasmSolver, cache 
     const hDofs = cached ? cached.hDofs : computeHDofCounts(mesh, fm);
     const { NH, NHz, htEdgeDofStart, htFaceDofStart } = hDofs;
 
-    const rhsRe = new Float64Array(NH), rhsIm = new Float64Array(NH);
-    const rhsHzRe = new Float64Array(NHz), rhsHzIm = new Float64Array(NHz);
     // Mass triplets: at most 64 (Ht) and 36 (Hz) per element.
     let nMt = 0, nMz = 0;
     const MtR = needMass ? new Int32Array(64 * nTris + NH) : null, MtC = needMass ? new Int32Array(64 * nTris + NH) : null;
@@ -133,6 +137,13 @@ export function projectH(mesh, fm, vecRe, vecIm, gamma, freq, wasmSolver, cache 
     const etR = _pjEtR, etI = _pjEtI, ezR = _pjEzR, ezI = _pjEzI;
     const Wx = _pjWx, Wy = _pjWy, cW = _pjCW, Nz = _pjNz, Gx = _pjGx, Gy = _pjGy;
     const MtEl = _pjMt, rR = _pjRR, rI = _pjRI, rzR = _pjRzR, rzI = _pjRzI;
+    const rhsT = [], rhsZ = [];
+    for (let mi = 0; mi < modes.length; mi++) {
+    const { vRe: vecRe, vIm: vecIm, gamma } = modes[mi];
+    const mass = needMass && mi === 0;
+    const rhsRe = new Float64Array(NH), rhsIm = new Float64Array(NH);
+    const rhsHzRe = new Float64Array(NHz), rhsHzIm = new Float64Array(NHz);
+    rhsT.push(rhsRe, rhsIm); rhsZ.push(rhsHzRe, rhsHzIm);
     const gRe = gamma.re, gIm = gamma.im;
 
     for (let t = 0; t < nTris; t++) {
@@ -176,7 +187,7 @@ export function projectH(mesh, fm, vecRe, vecIm, gamma, freq, wasmSolver, cache 
         }
 
         rR.fill(0); rI.fill(0); rzR.fill(0); rzI.fill(0);
-        if (needMass) MtEl.fill(0);
+        if (mass) MtEl.fill(0);
 
         // Quadrature on barycentric coordinates, bases written out as in
         // computeTriP2Matrices (tri_fem.js), same functions as ne1/ne2/nf1/nf2 and
@@ -218,17 +229,18 @@ export function projectH(mesh, fm, vecRe, vecIm, gamma, freq, wasmSolver, cache 
                 exR += Wx[k]*etR[k]; exI += Wx[k]*etI[k]; eyR += Wy[k]*etR[k]; eyI += Wy[k]*etI[k];
                 curlR += cW[k]*etR[k]; curlI += cW[k]*etI[k];
             }
-            // Ht RHS (γ-scaled convention)
-            const fxR = -dyR + gRe*(-eyR) - gIm*(-eyI);
-            const fxI = -dyI + gRe*(-eyI) + gIm*(-eyR);
-            const fyR = dxR + gRe*exR - gIm*exI;
-            const fyI = dxI + gRe*exI + gIm*exR;
+            // Ht RHS: gamma * z x (grad ez + et). The eigenvector holds Ez / gamma.
+            const sxR = -dyR - eyR, sxI = -dyI - eyI, syR = dxR + exR, syI = dxI + exI;
+            const fxR = gRe*sxR - gIm*sxI;
+            const fxI = gRe*sxI + gIm*sxR;
+            const fyR = gRe*syR - gIm*syI;
+            const fyI = gRe*syI + gIm*syR;
 
             for (let i = 0; i < 8; i++) {
                 const wxi = w*Wx[i], wyi = w*Wy[i];
                 rR[i] += wxi*fxR + wyi*fyR;
                 rI[i] += wxi*fxI + wyi*fyI;
-                if (needMass) for (let j = 0; j < 8; j++) MtEl[i*8+j] += wxi*Wx[j] + wyi*Wy[j];
+                if (mass) for (let j = 0; j < 8; j++) MtEl[i*8+j] += wxi*Wx[j] + wyi*Wy[j];
             }
             for (let i = 0; i < 6; i++) {
                 rzR[i] += w*Nz[i]*curlR;
@@ -240,7 +252,7 @@ export function projectH(mesh, fm, vecRe, vecIm, gamma, freq, wasmSolver, cache 
         for (let li = 0; li < 8; li++) {
             const gi = hD[li], si = hS[li];
             rhsRe[gi] += si*rR[li]*Area; rhsIm[gi] += si*rI[li]*Area;
-            if (needMass) for (let lj = 0; lj < 8; lj++) {
+            if (mass) for (let lj = 0; lj < 8; lj++) {
                 // Kept when the transpose entry is nonzero, so the pattern stays
                 // symmetric (rounding can zero only one of the pair).
                 const v = si*hS[lj]*MtEl[li*8+lj]*Area;
@@ -251,11 +263,13 @@ export function projectH(mesh, fm, vecRe, vecIm, gamma, freq, wasmSolver, cache 
         for (let li = 0; li < 6; li++) {
             const gi = hzD[li];
             rhsHzRe[gi] += rzR[li]*Area; rhsHzIm[gi] += rzI[li]*Area;
-            if (needMass) for (let lj = 0; lj < 6; lj++) {
+            if (mass) for (let lj = 0; lj < 6; lj++) {
                 const v = Area*P2_MASS[li*6+lj];
                 if (v !== 0) { MzR[nMz] = gi; MzC[nMz] = hzD[lj]; MzV[nMz++] = v; }
             }
         }
+    }
+
     }
 
     let csrHt, csrHz;
@@ -279,9 +293,9 @@ export function projectH(mesh, fm, vecRe, vecIm, gamma, freq, wasmSolver, cache 
         csrHz = cached.csrHz;
     }
 
-    const [hR, hI] = wasmSolver(NH, csrHt, [rhsRe, rhsIm]);
-    const [hzR, hzI] = wasmSolver(NHz, csrHz, [rhsHzRe, rhsHzIm]);
-    return { htRe: hR, htIm: hI, hzRe: hzR, hzIm: hzI, omu, NH, NHz, hDofs };
+    const hT = wasmSolver(NH, csrHt, rhsT), hZ = wasmSolver(NHz, csrHz, rhsZ);
+    return modes.map((_, mi) => ({ htRe: hT[2 * mi], htIm: hT[2 * mi + 1], hzRe: hZ[2 * mi], hzIm: hZ[2 * mi + 1],
+        omu, NH, NHz, hDofs }));
 }
 
 // --- Gather H DOFs (P2) for a triangle using full numbering ---
@@ -353,55 +367,64 @@ export function surfaceHSegments(mesh, fm, projH, isLossEdge, maxLen) {
 }
 
 export function computePoyntingFromProjectedH(mesh, fm, vecRe, vecIm, htRe, htIm, omu, hDofs) {
-    const { nodes, tris, triEdges, triSigns, nTris, nEdges } = mesh;
-    const { edgeF, faceF, nFreeTransverse } = fm;
-    const lzOff = nFreeTransverse;
-    const edgeVerts = [[0,1],[1,2],[2,0]];
+    const { nodes, tris, triEdges, triSigns, nTris } = mesh;
+    const { edgeF, faceF } = fm;
+    const etR = _pjEtR, etI = _pjEtI, hR = _pjRR, hI = _pjRI, Wx = _pjWx, Wy = _pjWy;
     let Pz = 0;
 
     for (let t = 0; t < nTris; t++) {
         if (faceF[2*t] < 0) continue;
 
-        const v0=tris[3*t],v1=tris[3*t+1],v2=tris[3*t+2];
-        const nNed = 8;
-        const {coeff,Area}=triCoefficients(nodes,v0,v1,v2);
-        const txs=[nodes[2*v0],nodes[2*v1],nodes[2*v2]];
-        const tys=[nodes[2*v0+1],nodes[2*v1+1],nodes[2*v2+1]];
+        const v0 = tris[3*t], v1 = tris[3*t+1], v2 = tris[3*t+2];
+        const x0 = nodes[2*v0], y0 = nodes[2*v0+1];
+        const x1 = nodes[2*v1], y1 = nodes[2*v1+1];
+        const x2 = nodes[2*v2], y2 = nodes[2*v2+1];
+        const sA = 0.5 * ((x0 - x2) * (y1 - y0) - (x0 - x1) * (y2 - y0));
+        const Area = Math.abs(sA);
+        const inv = (sA >= 0 ? 1 : -1) / (2 * Area);
+        const b0 = (y1 - y2) * inv, b1 = (y2 - y0) * inv, b2 = (y0 - y1) * inv;
+        const c0 = (x2 - x1) * inv, c1 = (x0 - x2) * inv, c2 = (x1 - x0) * inv;
 
-        // Gather Et from eigenvector
-        const eD=new Int32Array(nNed), eS=new Float64Array(nNed).fill(1);
-        for(let k=0;k<3;k++){
-            const eIdx=triEdges[3*t+k]; eD[k]=edgeF[2*eIdx]; eS[k]=triSigns[3*t+k];
-            eD[k+4]=edgeF[2*eIdx+1];
+        // Et from the eigenvector and Ht from the projection, in the local layout
+        // [ne1 x3, nf1, ne2 x3, nf2].
+        for (let k = 0; k < 3; k++) {
+            const eIdx = triEdges[3*t+k], sg = triSigns[3*t+k];
+            const g1 = edgeF[2*eIdx], g2 = edgeF[2*eIdx+1];
+            etR[k] = g1 >= 0 ? sg * vecRe[g1] : 0; etI[k] = g1 >= 0 ? sg * vecIm[g1] : 0;
+            etR[k+4] = g2 >= 0 ? vecRe[g2] : 0; etI[k+4] = g2 >= 0 ? vecIm[g2] : 0;
+            const base = hDofs ? hDofs.htEdgeDofStart[eIdx] : 2 * eIdx;
+            hR[k] = sg * htRe[base]; hI[k] = sg * htIm[base];
+            hR[k+4] = htRe[base+1]; hI[k+4] = htIm[base+1];
         }
-        eD[3]=faceF[2*t]; eD[7]=faceF[2*t+1];
-        const etR=new Float64Array(nNed),etI=new Float64Array(nNed);
-        for(let k=0;k<nNed;k++){const g=eD[k]; if(g>=0){etR[k]=eS[k]*vecRe[g]; etI[k]=eS[k]*vecIm[g];}}
+        const f1 = faceF[2*t], f2 = faceF[2*t+1];
+        etR[3] = f1 >= 0 ? vecRe[f1] : 0; etI[3] = f1 >= 0 ? vecIm[f1] : 0;
+        etR[7] = f2 >= 0 ? vecRe[f2] : 0; etI[7] = f2 >= 0 ? vecIm[f2] : 0;
+        const fb = hDofs ? hDofs.htEdgeTotal + hDofs.htFaceDofStart[t] : 2 * mesh.nEdges + 2 * t;
+        hR[3] = htRe[fb]; hI[3] = htIm[fb];
+        hR[7] = htRe[fb+1]; hI[7] = htIm[fb+1];
 
-        // Gather Ht from projection
-        const {hR,hI}=gatherHt(t, mesh, htRe, htIm, hDofs);
+        let acc = 0;
+        for (let q = 0; q < NQ; q++) {
+            const l0 = QL1[q], l1 = QL2[q], l2 = QL3[q];
+            const W0x = l0*b1 - l1*b0, W0y = l0*c1 - l1*c0;
+            const W1x = l1*b2 - l2*b1, W1y = l1*c2 - l2*c1;
+            const W2x = l2*b0 - l0*b2, W2y = l2*c0 - l0*c2;
+            const d0 = l0 - l1, d1 = l1 - l2, d2 = l2 - l0;
+            Wx[0] = W0x; Wy[0] = W0y; Wx[1] = W1x; Wy[1] = W1y; Wx[2] = W2x; Wy[2] = W2y;
+            Wx[3] = l0*W1x - l1*W2x; Wy[3] = l0*W1y - l1*W2y;
+            Wx[4] = W0x*d0; Wy[4] = W0y*d0; Wx[5] = W1x*d1; Wy[5] = W1y*d1; Wx[6] = W2x*d2; Wy[6] = W2y*d2;
+            Wx[7] = l1*W2x - l2*W0x; Wy[7] = l1*W2y - l2*W0y;
 
-        const nqp = NQ;
-        const qw = QW;
-        const ql1 = QL1, ql2 = QL2, ql3 = QL3;
-
-        for(let q=0;q<nqp;q++){
-            const w=qw[q];
-            const xq=txs[0]*ql1[q]+txs[1]*ql2[q]+txs[2]*ql3[q];
-            const yq=tys[0]*ql1[q]+tys[1]*ql2[q]+tys[2]*ql3[q];
-            const {Wx,Wy}=evalNedelecBasis(coeff, edgeVerts, xq, yq);
-
-            let exR=0,exI=0,eyR=0,eyI=0;
-            for(let k=0;k<nNed;k++){exR+=Wx[k]*etR[k];exI+=Wx[k]*etI[k];eyR+=Wy[k]*etR[k];eyI+=Wy[k]*etI[k];}
-
-            let hxR=0,hxI=0,hyR=0,hyI=0;
-            for(let k=0;k<nNed;k++){hxR+=Wx[k]*hR[k];hxI+=Wx[k]*hI[k];hyR+=Wy[k]*hR[k];hyI+=Wy[k]*hI[k];}
-            const htxR=hxI/omu, htxI=-hxR/omu;
-            const htyR=hyI/omu, htyI=-hyR/omu;
-
-            const sz = 0.5*( exR*htyR+exI*htyI - eyR*htxR-eyI*htxI );
-            Pz += w*Area*sz;
+            let exR = 0, exI = 0, eyR = 0, eyI = 0, hxR = 0, hxI = 0, hyR = 0, hyI = 0;
+            for (let k = 0; k < 8; k++) {
+                const wx = Wx[k], wy = Wy[k];
+                exR += wx*etR[k]; exI += wx*etI[k]; eyR += wy*etR[k]; eyI += wy*etI[k];
+                hxR += wx*hR[k]; hxI += wx*hI[k]; hyR += wy*hR[k]; hyI += wy*hI[k];
+            }
+            // H = (projected field) / (j omega mu); Sz = Re(Ex Hy* - Ey Hx*) / 2.
+            acc += QW[q] * (exR*hyI - exI*hyR - eyR*hxI + eyI*hxR);
         }
+        Pz += 0.5 * Area * acc / omu;
     }
     return Pz;
 }
@@ -698,7 +721,8 @@ export function solveConductorLoss(condRects, freq, sigma, extMesh, fm, vecRe, v
     // QEP SIBC eigenvalue (validated to −0.03% on analytic circular coax).
     const h2dl = evalH2dlCorrected(extMesh, fm, htRe, htIm, hzRe, hzIm, omu, isLossEdge,
         hDofs, cornerCtx, hSub_loss, epsR_loss, SAT_KAPPA * delta);
-    const Pproj = computePoyntingFromProjectedH(extMesh, fm, vecRe, vecIm, htRe, htIm, omu, hDofs);
+    // A caller passing its projection passes the power of that projection as well.
+    const Pproj = projectedH ? P : computePoyntingFromProjectedH(extMesh, fm, vecRe, vecIm, htRe, htIm, omu, hDofs);
     const Peff = Math.abs(Pproj) > 1e-30 ? Math.abs(Pproj) : P;
 
     const alpha_c_ac = Peff>1e-30 ? Rs*h2dl/(4*Peff) : 0;

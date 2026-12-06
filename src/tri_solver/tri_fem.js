@@ -1212,6 +1212,37 @@ export function femFromDecomposition(dec, k2, classEps = dec.classes) {
     };
 }
 
+// First-order change of an eigenvalue of the pencil with the class permittivities:
+// d(gamma^2)/d(eps_c) of the eigenpair (g2, v) of A v = g2 B v at k^2 and classEps,
+// [{ re, im }] per class. The pencil is complex symmetric, so the left eigenvector is
+// v itself (unconjugated products). The Robin term depends on Re(eps) alone and is
+// left out: the derivative is meant for a change of the loss.
+export function eigenEpsSensitivity(dec, k2, classEps, g2Re, g2Im, vRe, vIm) {
+    const N = dec.N, nc = dec.classes.length;
+    // v^T M v for a real symmetric template.
+    const quad = (M, vals) => {
+        const { rowPtr, colIdx } = M;
+        let re = 0, im = 0;
+        for (let i = 0; i < N; i++) {
+            let sr = 0, si = 0;
+            for (let p = rowPtr[i]; p < rowPtr[i + 1]; p++) { const c = colIdx[p], a = vals[p]; sr += a * vRe[c]; si += a * vIm[c]; }
+            re += vRe[i] * sr - vIm[i] * si;
+            im += vRe[i] * si + vIm[i] * sr;
+        }
+        return [re, im];
+    };
+    let [dRe, dIm] = quad(dec.B, dec.B.v0Re);
+    const num = [];
+    for (let c = 0; c < nc; c++) {
+        const [ar, ai] = quad(dec.A, dec.A.v1[c]), [br, bi] = quad(dec.B, dec.B.v1[c]);
+        const wr = k2 * classEps[c].re, wi = k2 * classEps[c].im;
+        dRe += wr * br - wi * bi; dIm += wr * bi + wi * br;
+        num.push([k2 * (ar - (g2Re * br - g2Im * bi)), k2 * (ai - (g2Re * bi + g2Im * br))]);
+    }
+    const d2 = dRe * dRe + dIm * dIm;
+    return num.map(([nr, ni]) => d2 > 0 ? { re: (nr * dRe + ni * dIm) / d2, im: (ni * dRe - nr * dIm) / d2 } : { re: 0, im: 0 });
+}
+
 // Concrete A(k), B(k) CSR pair at a single k² — a thin wrapper over the decomposed
 // assembly (verified equivalent to machine precision), for one-shot callers (the
 // mode viewer, tests) that don't reuse the templates across frequencies.

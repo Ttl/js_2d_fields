@@ -94,6 +94,16 @@ try {
         rows: document.querySelectorAll('#modes-list tr[data-idx]').length,
         eps: document.querySelector('#modes-list tr.selected td:nth-child(3)')?.textContent,
     }));
+    // The plot switches to the attenuation of the modes, which the list shows too.
+    const att = await page.evaluate(() => {
+        const sel = document.getElementById('modes-sweep-quantity');
+        const plot = q => { sel.value = q; sel.dispatchEvent(new Event('change')); return document.getElementById('modes-sweep-plot').data.some(t => t.y.some(v => v > 0)); };
+        const out = { total: plot('alpha_total'), cond: plot('alpha_c'), diel: plot('alpha_d'),
+            cells: [6, 7].map(n => document.querySelector(`#modes-list tr.selected td:nth-child(${n})`)?.textContent) };
+        plot('eps');
+        return out;
+    });
+    console.log('attenuation:', JSON.stringify(att));
     await page.evaluate(() => {
         const el = document.getElementById('modes-freq');
         el.value = '10 GHz';
@@ -107,7 +117,8 @@ try {
         mesh: !!document.getElementById('modes-plot')._modesMesh,
     }));
     console.log('sweep:', JSON.stringify(before), '-> 10 GHz', JSON.stringify(after));
-    sweepOk = before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps;
+    sweepOk = before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps
+        && att.total && att.cond && att.diel && att.cells.every(c => parseFloat(c) > 0);
 } catch (e) { console.log('sweep failed:', e.message); }
 console.log('mode sweep plots and lists a clicked frequency:', sweepOk);
 

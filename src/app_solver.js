@@ -1482,8 +1482,8 @@ async function inspectModesSweep(i, track = null) {
     }
 }
 
-// Dispersion plot of the sweep: eps_eff of every mode against frequency, with a
-// marker line at the listed frequency. Hidden without a sweep.
+// Plot of the sweep: eps_eff or the attenuation (dB/m) of every mode against
+// frequency, with a marker line at the listed frequency. Hidden without a sweep.
 function renderModesSweepPlot() {
     const Plotly = getPlotly();
     const el = document.getElementById('modes-sweep-plot');
@@ -1498,12 +1498,19 @@ function renderModesSweepPlot() {
     const fG = modesSweep.freqs.map(f => f * 1e-9);
     const DASH = { continuum: 'dash', spurious: 'dot' };
     const selTrack = modesResult && modesResult.modes[modesSelectedIdx] ? modesResult.modes[modesSelectedIdx].track : null;
+    const qSel = document.getElementById('modes-sweep-quantity');
+    const quantity = qSel && modesSweep.tracks.some(t => t.alpha_c) ? qSel.value : 'eps';
+    const isEps = quantity === 'eps';
+    const add = (a, b) => a.map((v, i) => v == null || b[i] == null ? null : v + b[i]);
+    const yOf = t => isEps ? t.eps : quantity === 'alpha_total' ? add(t.alpha_c, t.alpha_d) : t[quantity];
+    const yTitle = { eps: 'ε_eff', alpha_total: 'Attenuation (dB/m)', alpha_c: 'Conductor attenuation (dB/m)',
+        alpha_d: 'Dielectric attenuation (dB/m)' }[quantity];
     const traces = modesSweep.tracks.map((t, k) => ({
-        x: fG, y: t.eps, type: 'scatter', mode: 'lines', connectgaps: false,
+        x: fG, y: yOf(t), type: 'scatter', mode: 'lines', connectgaps: false,
         name: `${k}${t.parity ? ' ' + t.parity : ''}${t.status === 'propagating' ? '' : ' (' + t.status + ')'}`,
         line: { dash: DASH[t.status] || 'solid', width: k === selTrack ? 3 : 1.5 },
         customdata: t.eps.map(() => k),
-        hovertemplate: '%{x:.4g} GHz<br>&epsilon;<sub>eff</sub> %{y:.4f}<extra>mode ' + k + '</extra>',
+        hovertemplate: '%{x:.4g} GHz<br>' + (isEps ? '&epsilon;<sub>eff</sub> %{y:.4f}' : '%{y:.4g} dB/m') + '<extra>mode ' + k + '</extra>',
     }));
     const fSel = fG[modesSweepIdx];
     const layout = {
@@ -1511,7 +1518,8 @@ function renderModesSweepPlot() {
         paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
         font: { color: '#aaa' },
         xaxis: { title: { text: 'Frequency (GHz)' }, gridcolor: '#333', zeroline: false },
-        yaxis: { title: { text: 'ε_eff' }, gridcolor: '#333', zeroline: false, rangemode: 'tozero' },
+        // The attenuation diverges at every cutoff: a log axis keeps the curves apart.
+        yaxis: { title: { text: yTitle }, gridcolor: '#333', zeroline: false, ...(isEps ? { rangemode: 'tozero' } : { type: 'log' }) },
         hovermode: 'closest',
         showlegend: modesSweep.tracks.length <= 12,
         legend: { font: { size: 10 } },
@@ -1565,6 +1573,11 @@ function updateModesNotice() {
     notice.style.display = 'block';
 }
 
+// Attenuation in dB/m for the mode list.
+function fmtAlpha(a) {
+    return a == null || !Number.isFinite(a) ? '–' : a === 0 ? '0' : Number(a.toPrecision(3)).toString();
+}
+
 function renderModesTable() {
     const container = document.getElementById('modes-list');
     if (!container) return;
@@ -1577,6 +1590,8 @@ function renderModesTable() {
     const hasParity = modesResult.modes.some(m => m.parity);
     let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th>'
         + '<th title="Change of the effective permittivity over the last mesh refinement pass">&Delta; pass</th><th>overlap</th>'
+        + '<th title="Conductor attenuation in dB/m: surface-impedance loss of the mode on the conductor faces and the grounded walls">&alpha;<sub>c</sub></th>'
+        + '<th title="Dielectric attenuation in dB/m">&alpha;<sub>d</sub></th>'
         + (hasParity ? '<th title="Wall on the symmetry plane: magnetic (even) or electric (odd)">sym</th>' : '')
         + '</tr></thead><tbody>';
     modesResult.modes.forEach((m, i) => {
@@ -1587,6 +1602,7 @@ function renderModesTable() {
         html += `<tr class="${m.status}" data-idx="${i}">` +
             `<td>${i}</td><td class="status">${STATUS_LABEL[m.status] || m.status}${star}</td>` +
             `<td>${eeff}</td><td>${m.eps_change != null ? m.eps_change.toExponential(0) : '–'}</td><td>${m.overlap.toFixed(3)}</td>` +
+            `<td>${fmtAlpha(m.alpha_c)}</td><td>${fmtAlpha(m.alpha_d)}</td>` +
             (hasParity ? `<td>${m.parity || ''}</td>` : '') + '</tr>';
     });
     html += '</tbody></table>';
@@ -2813,6 +2829,7 @@ function bindEvents() {
         });
     }
     document.getElementById('modes-sweep')?.addEventListener('change', syncCheckboxSections);
+    document.getElementById('modes-sweep-quantity')?.addEventListener('change', renderModesSweepPlot);
 
     // Plot options redraw the solved fields.
     const redrawFields = () => { if (solver && solver.solution_valid) draw(); };

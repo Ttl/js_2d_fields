@@ -35,11 +35,11 @@ import { buildTriFreedomMap, solveTriStatic, computeTriEnergy, refineTriMesh, re
          markTrianglesForRefinement, triP2Stiffness,
          triCoefficients, lvGrad, leGrad,
          staticToEdgeDofs, analyticSeedDofs, assembleTriFEM, assembleTriFEMDecomposed,
-         femFromDecomposition, decompositionClassEps, buildTriGauge, gaugeSeed, gaugeExpand,
+         femFromDecomposition, decompositionClassEps, eigenEpsSensitivity, buildTriGauge, gaugeSeed, gaugeExpand,
          evalFieldsAtPoint } from './tri_fem.js';
 import { sweepPencil } from './mode_sweep.js';
 import { staticConductorLoss, solveConductorLoss, computeHtZZMetric,
-         projectH, computePoyntingFromProjectedH, surfaceHSegments } from './conductor_loss.js';
+         projectH, projectHMulti, computePoyntingFromProjectedH, surfaceHSegments } from './conductor_loss.js';
 import { csqrt } from './fem_core.js';
 import { mqsConductorLoss, mqsPecInductance, refineSkinBand, condThinDim } from './mqs_loss.js';
 import { checkMeshQuality } from './tri_mesh.js';
@@ -174,6 +174,13 @@ function lossyEpsMap(mesh, tandFloor = 0.002) {
         const loss = Math.max(lossMap ? lossMap[t].re : 0, er * tandFloor);
         out[t] = { re: er, im: -loss };
     }
+    return out;
+}
+
+// A triangle of each material class of a decomposition.
+function classTriangles(dec) {
+    const out = new Int32Array(dec.classes.length).fill(-1);
+    for (let t = 0; t < dec.clsOf.length; t++) if (out[dec.clsOf[t]] < 0) out[dec.clsOf[t]] = t;
     return out;
 }
 
@@ -2246,6 +2253,15 @@ export class TriBackend {
         }
     }
 
+    // Surface impedance of the waveguide wall at f, with its roughness and plating.
+    _wgWallZs(f) {
+        const s = this.solver, sigma = s.sigma_cond ?? 5.8e7, pl = s.plating;
+        return (pl && pl.sigma > 0)
+            ? calculate_Zrough_layered(f, sigma, pl.rq ?? s.rq ?? 0, pl.sigma, pl.thickness ?? 0,
+                pl.rq_interface ?? pl.rq ?? s.rq ?? 0)
+            : calculate_Zrough(f, sigma, s.rq ?? 0);
+    }
+
     // Conductor loss of a waveguide mode at f. Returns { alpha_c_np, R_ac }.
     //
     // solveConductorLoss needs NO waveguide special-casing: with an empty rect list
@@ -2279,11 +2295,7 @@ export class TriBackend {
         // Surface finish: smooth-metal Rs is what solveConductorLoss assumed.
         const delta = Math.sqrt(2 / (omega * MU0 * sigma));
         const Rs = 1 / (sigma * delta);
-        const pl = s.plating;
-        const Zs = (pl && pl.sigma > 0)
-            ? calculate_Zrough_layered(f, sigma, pl.rq ?? s.rq ?? 0, pl.sigma, pl.thickness ?? 0,
-                pl.rq_interface ?? pl.rq ?? s.rq ?? 0)
-            : calculate_Zrough(f, sigma, s.rq ?? 0);
+        const Zs = this._wgWallZs(f);
         // Re(Zs) carries the loss and Im(Zs) the internal inductance; solveConductorLoss
         // evaluated BOTH at the smooth Rs, so each is recovered by its own scaling of the
         // same integral. Smooth metal has Zs = Rs(1+j) => fX = fR, which is why a bare
@@ -4421,6 +4433,25 @@ export class TriBackend {
         if (fresh) this._modesEpsChange(list);
         const lateral = this._isWG ? null : this._classifyLateral(list, abc, k2);
         this._modesState = { list, f, k2 };
+        let thin = false;
+        for (const m of list) {
+            m.alpha_c = m.alpha_d = m.alpha_total = null;
+            if (m.status === 'spurious') continue;
+            const P = solves.find(q => q.parity === m.parity);
+            const L = this._modesLoss(P, m, f, mesh.lossMap);
+            if (L.alpha_c != null) m.alpha_c = NP_TO_DB * L.alpha_c;
+            if (L.alpha_d != null) m.alpha_d = NP_TO_DB * L.alpha_d;
+            if (L.alpha_c != null && L.alpha_d != null) m.alpha_total = m.alpha_c + m.alpha_d;
+            thin ||= !!L.thin;
+        }
+        // Wall loss couples modes closer in beta than their attenuation: each then has
+        // the loss of the mix the eigensolve returned, only the sum is that of the pair.
+        const mixed = [];
+        const betaOf = m => Math.sqrt(Math.max(0, -m.g2Re));
+        list.forEach((a, i) => list.forEach((b, j) => {
+            if (j <= i || a.parity !== b.parity || !(a.alpha_c > 0) || !(b.alpha_c > 0)) return;
+            if (Math.abs(betaOf(a) - betaOf(b)) < 3 * Math.max(a.alpha_c, b.alpha_c) / NP_TO_DB) mixed.push(`${i} and ${j}`);
+        }));
         // The listed modes are those of the cross-section as drawn. Grounds that no
         // conductor or PEC wall connects float against each other here, unlike in the
         // RLGC solve (see _eigenAbc), so parallel-plate modes between them are listed
@@ -4446,17 +4477,99 @@ export class TriBackend {
         // which the warning above covers: a wider domain settles nothing.
         const floating = warnings.some(w => w.type === 'floating-grounds');
         if (lateral && !floating) warnings.push(...lateral.warnings);
+        if (mixed.length) {
+            warnings.push({ type: 'modes-loss-degenerate', message:
+                `Modes ${mixed.join(', ')} are degenerate within their conductor loss, which couples them: the `
+                + 'conductor attenuation listed for each is that of the mix the eigensolver returned. Their sum is '
+                + 'that of the pair.' });
+        }
+        if (thin) {
+            warnings.push({ type: 'modes-loss-thin', message:
+                'The conductor attenuation of the modes is a surface-impedance estimate, which needs the skin '
+                + 'depth to be small against the conductor thickness. It is not at this frequency: use the '
+                + 'RLGC solve for the loss of the line modes.' });
+        }
         if (solves.some(P => !P.complete)) {
             warnings.push({ type: 'modes-incomplete', message:
                 'The search for propagating modes did not settle the whole eps_eff range: a mode '
                 + 'may be missing from the list. Raise the mode count or the mesh density.' });
         }
         return {
-            modes: list.map(({ vRe, vIm, fm, ovls, ...m }) => m),   // strip eigenvectors from the summary
+            modes: list.map(({ vRe, vIm, fm, ovls, dEps, ...m }) => m),   // strip eigenvectors from the summary
             nconv, N: Nmax, nTris: mesh.nTris, symmetry: !!this.symmetry, warnings,
             surface_wave_eps: lateral ? lateral.limit : null,
             lateral_unsettled: !!(lateral && lateral.unsettled && !floating),
         };
+    }
+
+    // Attenuation of a listed mode at f in Np/m, { alpha_c, alpha_d, thin }, a part null
+    // where it could not be evaluated. P: the eigensolve the mode belongs to.
+    // alpha_d: the eigensolve carries a floored dielectric loss (lossyEpsMap), so the
+    // eigenvalue is moved to the loss of lossMap, and to none, with its first-order
+    // sensitivity to the class permittivities. The difference of the two attenuations
+    // is the dielectric part, without what the radiating walls take.
+    // alpha_c: surface-impedance loss of the mode's H field on the conductor faces and
+    // the grounded walls, with the roughness and plating of each face. thin: a
+    // conductor is not thick against the skin depth, where this estimate fails.
+    _modesLoss(P, m, f, lossMap, projH = null) {
+        const s = this.solver, mesh = this.mesh, cr = this.condRect;
+        const omega = 2 * Math.PI * f;
+        const out = { alpha_c: null, alpha_d: null, thin: false };
+        if (m.dEps && P.clsTri) {
+            let tRe = m.g2Re, tIm = m.g2Im, zRe = m.g2Re, zIm = m.g2Im;
+            for (let c = 0; c < m.dEps.length; c++) {
+                const l = lossMap[P.clsTri[c]], d = m.dEps[c];
+                const used = -P.classEps[c].im, diff = used - (l.re + (l.sigma || 0) / (omega * eps0));
+                // Change of eps: j*diff to the loss of lossMap, j*used to none.
+                tRe -= d.im * diff; tIm += d.re * diff;
+                zRe -= d.im * used; zIm += d.re * used;
+            }
+            const att = (re, im) => { const g = csqrt(re, im); return g.im < 0 ? -g.re : g.re; };
+            out.alpha_d = att(tRe, tIm) - att(zRe, zIm);
+        }
+        try {
+            const L = P.loss || (P.loss = { mask: buildLossEdges(mesh, P.fm, cr), proj: {}, groups: {} });
+            if (!L.mask.some(v => v)) { out.alpha_c = 0; return out; }
+            const omu = omega * MU0;
+            projH ||= this._modesProjectH(P, [m], f)[0];
+            const Pz = Math.abs(computePoyntingFromProjectedH(mesh, P.fm, m.vRe, m.vIm, projH.htRe, projH.htIm, omu, projH.hDofs));
+            if (!(Pz > 1e-300)) return out;
+            const sigmaRef = s.sigma_cond ?? 5.8e7;
+            let groups;
+            if (this._isWG) groups = [{ Zs: this._wgWallZs(f), mask: L.mask }];
+            else {
+                groups = buildSurfaceGroups(s, mesh, P.fm, cr, L.mask, f, L.groups).groups;
+                if (!groups.length) {
+                    const { sigma, rq } = effectiveSurface(s);
+                    groups = [{ Zs: calculate_Zrough(f, sigma, rq), mask: L.mask }];
+                }
+            }
+            // The wall ring of a waveguide has no sharp corner for the corner model.
+            const rects = this._isWG ? [] : cr.rects;
+            let minDim = Infinity;
+            for (const c of rects) minDim = Math.min(minDim, c.shape ? condThinDim(c) : Math.min(c.xmax - c.xmin, c.ymax - c.ymin));
+            let alpha = 0;
+            for (const g of groups) {
+                const sigmaG = g.sigma || sigmaRef;
+                const delta = Math.sqrt(2 / (omu * sigmaG));
+                // Z0 = 1: R_ac / 2 is the smooth-metal attenuation of the group.
+                const loss = solveConductorLoss(rects, f, sigmaG, mesh, P.fm, m.vRe, m.vIm,
+                    m.g2Re, m.g2Im, Pz, 1, mesh.epsMap, g.mask, projH, this.ctx.wasmSolver);
+                alpha += loss.R_ac / 2 * g.Zs.re * sigmaG * delta;
+                if (delta > 0.15 * minDim) out.thin = true;
+            }
+            if (Number.isFinite(alpha)) out.alpha_c = alpha;
+        } catch { /* alpha_c stays null */ }
+        return out;
+    }
+
+    // H of modes of the eigensolve P at f (projectH), in one solve.
+    _modesProjectH(P, modes, f) {
+        const L = P.loss || (P.loss = { mask: buildLossEdges(this.mesh, P.fm, this.condRect), proj: {}, groups: {} });
+        return projectHMulti(this.mesh, P.fm, modes.map(m => {
+            const g = csqrt(m.g2Re, m.g2Im);
+            return { vRe: m.vRe, vIm: m.vIm, gamma: g.im < 0 ? { re: -g.re, im: -g.im } : g };
+        }), f, this.ctx.wasmSolver, L.proj);
     }
 
     // Propagating modes of the cross-section on `mesh` at f, per eigensolve: one on the
@@ -4496,7 +4609,8 @@ export class TriBackend {
         const eps = lossyEpsMap(mesh), eHi = 1.01 * maxEpsRe(mesh.epsMap);
         const spurious = this._modesSpuriousTest(mesh, abc);
         const run = ({ parity, names, abcP, fm }) => {
-            const fem = assembleTriFEM(mesh, fm, k2, eps, abcP, cr, null);
+            const dec = assembleTriFEMDecomposed(mesh, fm, eps, abcP, cr, null);
+            const fem = femFromDecomposition(dec, k2);
             const N = fem.N;
             // Absolute ceiling (mirrors the FDM "Problem too large" guard): a clean error
             // instead of an eigensolver heap abort.
@@ -4504,8 +4618,9 @@ export class TriBackend {
                 throw new Error(`Problem too large for the full-wave solver (~${(eigenSolveBytes(N, fem) / 1e9).toFixed(1)} GB). Reduce Max Nodes or the domain/frequency.`);
             const sl = sliceModes(this.ctx, fem, k2, 1e-4, eHi, eFirst * (1 + 1e-3), cap, quick ? 80 : 320);
             const modes = sl.modes.map(m => ({ g2Re: m.g2Re, g2Im: m.g2Im, eps_eff: m.e,
-                status: spurious(m.e, fm, m.vRe, m.vIm) ? 'spurious' : 'propagating', parity, fm, vRe: m.vRe, vIm: m.vIm }));
-            return { parity, names, fm, N, modes, complete: sl.complete };
+                status: spurious(m.e, fm, m.vRe, m.vIm) ? 'spurious' : 'propagating', parity, fm, vRe: m.vRe, vIm: m.vIm,
+                dEps: eigenEpsSensitivity(dec, k2, dec.classes, m.g2Re, m.g2Im, m.vRe, m.vIm) }));
+            return { parity, names, fm, N, modes, complete: sl.complete, classEps: dec.classes, clsTri: classTriangles(dec) };
         };
         // A quick result is kept where it settled the whole range.
         const solves = setups.map((su, i) => (hit && c.out.solves[i].complete) ? c.out.solves[i] : run(su));
@@ -4606,7 +4721,7 @@ export class TriBackend {
                 };
                 const sw = sweepPencil(this.ctx, dec, freqs, { classEpsAt, anchor, near, nFT: su.fm.nFreeTransverse, cap: nev, eLo,
                     onStep: onStep ? st => onStep({ ...st, parity: su.parity }) : null });
-                pencils.push({ ...su, N: dec.N, sw });
+                pencils.push({ ...su, N: dec.N, sw, dec, classEpsAt, clsTri: classTriangles(dec) });
             }
         } catch (e) { return { freqs, tracks: [], anchors: [], error: String(e && e.message || e) }; }
         this._sweep = { freqs, nev, abc, pencils };
@@ -4615,11 +4730,24 @@ export class TriBackend {
         const tracks = [];
         for (const P of pencils) {
             P.trackBase = tracks.length;
-            for (let t = 0; t < P.sw.nTracks; t++) tracks.push({ parity: P.parity, status: 'propagating', eps: new Array(nf).fill(null), last: -1 });
-            P.sw.points.forEach((pt, i) => pt.forEach(m => {
-                const tr = tracks[P.trackBase + m.track];
-                tr.eps[i] = m.e; tr.last = i;
-            }));
+            for (let t = 0; t < P.sw.nTracks; t++) tracks.push({ parity: P.parity, status: 'propagating', eps: new Array(nf).fill(null),
+                alpha_c: new Array(nf).fill(null), alpha_d: new Array(nf).fill(null), last: -1 });
+            P.sw.points.forEach((pt, i) => {
+                if (!pt.length) return;
+                const f = freqs[i], k2 = (2 * Math.PI * f / c0) ** 2;
+                const classEps = P.classEps = P.classEpsAt(f);
+                const lossMap = causal && f !== fTop ? this._materialMapsAt(f, true).lossMap : mesh.lossMap;
+                const full = pt.map(m => this._sweepMode(P, m, k2, classEps));
+                let proj = null;
+                try { proj = this._modesProjectH(P, full, f); } catch { proj = null; }
+                pt.forEach((m, k) => {
+                    const tr = tracks[P.trackBase + m.track];
+                    tr.eps[i] = m.e; tr.last = i;
+                    const L = this._modesLoss(P, full[k], f, lossMap, proj && proj[k]);
+                    if (L.alpha_c != null) tr.alpha_c[i] = NP_TO_DB * L.alpha_c;
+                    if (L.alpha_d != null) tr.alpha_d[i] = NP_TO_DB * L.alpha_d;
+                });
+            });
         }
         for (const i of [...new Set(tracks.map(t => t.last))].filter(i => i >= 0)) {
             const r = this.inspectSweep(i);
@@ -4644,6 +4772,13 @@ export class TriBackend {
             nTris: mesh.nTris, symmetry: !!this.symmetry, warnings };
     }
 
+    // Mode m of a swept pencil P at k^2 on the full mesh, as _modesLoss takes it.
+    _sweepMode(P, m, k2, classEps) {
+        const { vRe, vIm } = P.sw.expand(m);
+        return { g2Re: m.g2Re, g2Im: m.g2Im, vRe, vIm,
+            dEps: eigenEpsSensitivity(P.dec, k2, classEps, m.g2Re, m.g2Im, vRe, vIm) };
+    }
+
     // The modes of the last sweep at freqs[i], as solveModes returns them (each with
     // the index `track` of its curve), held for getModeField().
     inspectSweep(i) {
@@ -4652,15 +4787,19 @@ export class TriBackend {
         const f = sw.freqs[i], mesh = this.mesh;
         this._syncMaterials(f);
         const spurious = this._modesSpuriousTest(mesh, sw.abc);
-        const solves = sw.pencils.map(P => ({
-            parity: P.parity, names: P.names, fm: P.fm, N: P.N, complete: true,
-            modes: P.sw.points[i].map(m => {
-                const { vRe, vIm } = P.sw.expand(m);
-                return { g2Re: m.g2Re, g2Im: m.g2Im, eps_eff: m.e, track: P.trackBase + m.track,
-                    status: spurious(m.e, P.fm, vRe, vIm) ? 'spurious' : 'propagating', parity: P.parity, fm: P.fm, vRe, vIm };
-            }),
-        }));
-        return { ...this._modesFinish(f, sw.nev, { abc: sw.abc, k2: (2 * Math.PI * f / c0) ** 2, solves }, false), freq: f };
+        const k2 = (2 * Math.PI * f / c0) ** 2;
+        const solves = sw.pencils.map(P => {
+            const classEps = P.classEpsAt(f);
+            // The loss caches of the pencil are shared by every point.
+            const loss = P.loss || (P.loss = { mask: buildLossEdges(mesh, P.fm, this.condRect), proj: {}, groups: {} });
+            return { parity: P.parity, names: P.names, fm: P.fm, N: P.N, complete: true, classEps, clsTri: P.clsTri, loss,
+                modes: P.sw.points[i].map(m => {
+                    const sm = this._sweepMode(P, m, k2, classEps);
+                    return { ...sm, eps_eff: m.e, track: P.trackBase + m.track,
+                        status: spurious(m.e, P.fm, sm.vRe, sm.vIm) ? 'spurious' : 'propagating', parity: P.parity, fm: P.fm };
+                }) };
+        });
+        return { ...this._modesFinish(f, sw.nev, { abc: sw.abc, k2, solves }, false), freq: f };
     }
 
     // Modes-solve part of a refinement pass: the propagating modes at the Modes frequency
