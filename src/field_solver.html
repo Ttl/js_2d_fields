@@ -519,6 +519,14 @@
         <div class="control-group">
             <label><input type="checkbox" id="chk_causal_materials" checked> Use Causal Material Parameters <span class="help-icon" onclick="showHelpModal('causal', event)">?</span></label>
         </div>
+        <div class="control-group">
+            <label for="sel_z0_definition">Full-wave Z<sub>0</sub> Definition <span class="help-icon" onclick="showHelpModal('z0_definition', event)">?</span></label>
+            <select id="sel_z0_definition">
+                <option value="static">Static inductance</option>
+                <option value="pi">Power-current</option>
+                <option value="pv">Power-voltage</option>
+            </select>
+        </div>
         </div>
     </div>
 
@@ -1583,6 +1591,10 @@
         conductivity: {
             title: 'Conductivity',
                 body: '<p>Electrical conductivity of the conductor material.</p><p><strong>Common materials at room temperature:</strong></p><ul><li>Silver: 6.3×10<sup>7</sup> S/m</li><li>Copper: 5.8×10<sup>7</sup> S/m</li><li>Gold: 4.5×10<sup>7</sup> S/m</li><li>Aluminium: 3.5×10<sup>7</sup> S/m</li><li>Nickel: 1.4×10<sup>7</sup> S/m</li></ul><p>At low frequencies Nickel has high magnetic permeability that increases conductor losses and is not yet supported.</p>'
+        },
+        z0_definition: {
+            title: 'Full-wave Z0 definition',
+            body: '<p>Above the quasi-static range the mode of a line is not TEM and has no unique characteristic impedance. The propagation constant, &epsilon;<sub>eff</sub> and the attenuation are the same for every choice here. Only Z<sub>0</sub> changes, and with it the split of the line into L and C (and R and G), which sets the reflections in the S-parameters.</p><ul><li><b>Static inductance</b>: L keeps its static value and the dispersion goes into C, so Z<sub>0</sub> falls as 1/&radic;&epsilon;<sub>eff</sub>.</li><li><b>Power-current</b>: Z<sub>0</sub> = 2P/|I|&sup2; from the power the mode carries and the current on the signal conductor. The usual definition for microstrip, it rises with frequency as the fields pull in under the trace.</li><li><b>Power-voltage</b>: Z<sub>0</sub> = |V|&sup2;/2P, with the voltage taken along the shortest straight path from the signal conductor to ground (under the middle of a microstrip trace, across the slot of a coplanar line whose gap is smaller than the substrate height, to the symmetry plane for the odd mode of a tightly coupled pair). It depends on that path.</li></ul><p>All three agree at low frequency: the result is scaled so that it meets the static Z<sub>0</sub> there. The differences grow with frequency and substrate thickness: on a 0.25 mm substrate about 1 % at 10 GHz and 5 to 20 % at 60 GHz. Asymmetric pairs keep the static inductance. The quasi-static solver has no dispersion and is not affected.</p>'
         },
         causal: {
             title: 'Causal Material Parameters',

@@ -36,7 +36,7 @@ import { buildTriFreedomMap, solveTriStatic, computeTriEnergy, refineTriMesh, re
          triCoefficients, lvGrad, leGrad,
          staticToEdgeDofs, analyticSeedDofs, assembleTriFEM, assembleTriFEMDecomposed,
          femFromDecomposition, decompositionClassEps, eigenEpsSensitivity, buildTriGauge, gaugeSeed, gaugeExpand,
-         evalFieldsAtPoint } from './tri_fem.js';
+         evalFieldsAtPoint, computeTriP2Matrices, getLzOffsets } from './tri_fem.js';
 import { sweepPencil } from './mode_sweep.js';
 import { staticConductorLoss, solveConductorLoss, computeHtZZMetric,
          projectH, projectHMulti, computePoyntingFromProjectedH, surfaceHSegments } from './conductor_loss.js';
@@ -799,6 +799,120 @@ function classLossFill(dec, k2, classEps, res, i, N) {
     const d = eigenEpsSensitivity(dec, k2, classEps, res.evalsRe[i], res.evalsIm[i],
         res.evecsRe.subarray(i * N, (i + 1) * N), res.evecsIm.subarray(i * N, (i + 1) * N));
     return { q: d.map(v => -v.re / k2), tri: classTriangles(dec) };
+}
+
+// Straight voltage path of a static drive w: from the conductor node at the largest
+// |w| nearest a grounded edge (w = 0 on a conductor, a PEC wall or an electric symmetry
+// plane) to the nearest point of that edge. Of the nodes at about that distance the
+// one on the symmetry plane is taken, else the middle one. Returns [x0, y0, x1, y1],
+// or null without a ground.
+function voltagePath(mesh, fm, w, condRect) {
+    const { nodes, edges, nEdges, nNodes } = mesh;
+    const { nodeF } = fm, pv = w.phiVertex;
+    let wMax = 0;
+    for (let n = 0; n < nNodes; n++) if (nodeF[n] < 0 && Math.abs(pv[n]) > wMax) wMax = Math.abs(pv[n]);
+    if (!(wMax > 0)) return null;
+    const gnd = [];
+    for (let e = 0; e < nEdges; e++) {
+        const a = edges[2 * e], b = edges[2 * e + 1];
+        if (nodeF[a] < 0 && nodeF[b] < 0 && Math.abs(pv[a]) < 1e-9 * wMax && Math.abs(pv[b]) < 1e-9 * wMax && Math.abs(w.phiEdge[e]) < 1e-9 * wMax) gnd.push(a, b);
+    }
+    if (!gnd.length) return null;
+    // Nearest point of the grounded edges to (x, y).
+    const nearest = (x, y) => {
+        let best = Infinity, bx = 0, by = 0;
+        for (let k = 0; k < gnd.length; k += 2) {
+            const ax = nodes[2 * gnd[k]], ay = nodes[2 * gnd[k] + 1], dx = nodes[2 * gnd[k + 1]] - ax, dy = nodes[2 * gnd[k + 1] + 1] - ay;
+            const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)));
+            const px = ax + t * dx, py = ay + t * dy, d = Math.hypot(x - px, y - py);
+            if (d < best) { best = d; bx = px; by = py; }
+        }
+        return [best, bx, by];
+    };
+    const cand = [];
+    let dMin = Infinity;
+    for (let n = 0; n < nNodes; n++) {
+        if (nodeF[n] >= 0 || Math.abs(pv[n]) < 0.999 * wMax) continue;
+        const [d, bx, by] = nearest(nodes[2 * n], nodes[2 * n + 1]);
+        cand.push([d, nodes[2 * n], nodes[2 * n + 1], bx, by]);
+        if (d < dMin) dMin = d;
+    }
+    const near = cand.filter(c => c[0] <= 1.001 * dMin);
+    if (!near.length || !(dMin > 0)) return null;
+    const symX = condRect.symmetry > 1 ? condRect.xmin_domain : null;
+    let pick = symX !== null ? near.find(c => Math.abs(c[1] - symX) < 1e-9 * dMin && Math.abs(c[3] - symX) < 1e-9 * dMin) : null;
+    if (!pick) {
+        const cx = near.reduce((a, c) => a + c[1], 0) / near.length, cy = near.reduce((a, c) => a + c[2], 0) / near.length;
+        pick = near.reduce((a, c) => Math.hypot(c[1] - cx, c[2] - cy) < Math.hypot(a[1] - cx, a[2] - cy) ? c : a);
+    }
+    return pick.slice(1);
+}
+
+// Impedance of an eigenmode against the static drive w (potential 1 on the driven
+// conductors, 0 on the grounds), in ohm up to the symmetry factor of the domain.
+// 'pi', power-current: 2 P / |I|^2. P is the quadratic form of the transverse block of
+// the pencil, et^H (Wtt et + Dzt^T ez), and I the reaction of the longitudinal equation
+// on the conductor nodes, tested with w: int grad w . (et + grad ez) - k^2 int eps w ez.
+// Neither integrates a field on the conductor surface.
+// 'pv', power-voltage: |V|^2 / (2 P), V the integral of Et along `path`.
+function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
+    const { nodes, tris, triEdges, triSigns, nTris } = mesh;
+    const { edgeF, faceF, nodeF, edgeNodeF } = fm;
+    const { lzOff, lzEdgeMidOff } = getLzOffsets(fm);
+    const k2 = (2 * Math.PI * f / c0) ** 2, beta = Math.sqrt(-fw.g2Re), omu = 2 * Math.PI * f * MU0;
+    const etR = new Float64Array(8), etI = new Float64Array(8), ezR = new Float64Array(6), ezI = new Float64Array(6);
+    const wl = new Float64Array(6);
+    const vRe = fw.vRe, vIm = fw.vIm;
+    let pt = 0, rRe = 0, rIm = 0;
+    for (let t = 0; t < nTris; t++) {
+        if (faceF[2 * t] < 0) continue;
+        const v0 = tris[3 * t], v1 = tris[3 * t + 1], v2 = tris[3 * t + 2];
+        for (let k = 0; k < 3; k++) {
+            const e = triEdges[3 * t + k], g1 = edgeF[2 * e], g2 = edgeF[2 * e + 1], sg = triSigns[3 * t + k];
+            etR[k] = g1 >= 0 ? sg * vRe[g1] : 0; etI[k] = g1 >= 0 ? sg * vIm[g1] : 0;
+            etR[k + 4] = g2 >= 0 ? vRe[g2] : 0; etI[k + 4] = g2 >= 0 ? vIm[g2] : 0;
+            const nf = nodeF[tris[3 * t + k]], enf = edgeNodeF[e];
+            ezR[k] = nf >= 0 ? vRe[lzOff + nf] : 0; ezI[k] = nf >= 0 ? vIm[lzOff + nf] : 0;
+            ezR[k + 3] = enf >= 0 ? vRe[lzEdgeMidOff + enf] : 0; ezI[k + 3] = enf >= 0 ? vIm[lzEdgeMidOff + enf] : 0;
+            wl[k] = w.phiVertex[tris[3 * t + k]]; wl[k + 3] = w.phiEdge[e];
+        }
+        const f1 = faceF[2 * t], f2 = faceF[2 * t + 1];
+        etR[3] = f1 >= 0 ? vRe[f1] : 0; etI[3] = f1 >= 0 ? vIm[f1] : 0;
+        etR[7] = f2 >= 0 ? vRe[f2] : 0; etI[7] = f2 >= 0 ? vIm[f2] : 0;
+        // Unit permittivity: BttRe is the full transverse mass, Dzz2Re the nodal mass.
+        const m = computeTriP2Matrices(nodes, v0, v1, v2, 1, 0);
+        for (let i = 0; i < 8; i++) {
+            let sr = 0, si = 0;
+            for (let j = 0; j < 8; j++) { const a = m.BttRe[i * 8 + j]; sr += a * etR[j]; si += a * etI[j]; }
+            for (let j = 0; j < 6; j++) { const a = m.Dzt[j * 8 + i]; sr += a * ezR[j]; si += a * ezI[j]; }
+            pt += etR[i] * sr + etI[i] * si;
+        }
+        if (def !== 'pi') continue;
+        const ke = k2 * epsMap[t].re;
+        for (let i = 0; i < 6; i++) {
+            if (wl[i] === 0) continue;
+            let sr = 0, si = 0;
+            for (let j = 0; j < 8; j++) { const a = m.Dzt[i * 8 + j]; sr += a * etR[j]; si += a * etI[j]; }
+            for (let j = 0; j < 6; j++) { const a = m.Dzz1[i * 6 + j] - ke * m.Dzz2Re[i * 6 + j]; sr += a * ezR[j]; si += a * ezI[j]; }
+            rRe += wl[i] * sr; rIm += wl[i] * si;
+        }
+    }
+    if (def === 'pi') return omu * pt / (beta * (rRe * rRe + rIm * rIm));
+    if (!path) return NaN;
+    // Midpoint rule along the path, the ends pulled in off the conductor faces.
+    const { locate } = buildLocator(mesh);
+    const [x0, y0, x1, y1] = path, n = 200;
+    let vr = 0, vi = 0;
+    for (let k = 0; k < n; k++) {
+        const u = (k + 0.5) / n, x = x0 + (x1 - x0) * u, y = y0 + (y1 - y0) * u;
+        let t = locate(x, y);
+        // On a domain edge (symmetry plane) the point is located just inside.
+        if (t < 0) t = locate(x + 1e-9 * Math.hypot(x1 - x0, y1 - y0), y);
+        if (t < 0 || faceF[2 * t] < 0) return NaN;
+        const e = evalFieldsAtPoint(t, x, y, mesh, fm, vRe, vIm);
+        vr += e.exr * (x1 - x0) + e.eyr * (y1 - y0); vi += e.exi * (x1 - x0) + e.eyi * (y1 - y0);
+    }
+    return (vr * vr + vi * vi) / (n * n) * omu / (beta * pt);
 }
 
 // Imaginary part of eps_eff of a mode with the loss filling factors `fill` on lossMap,
@@ -2923,7 +3037,7 @@ export class TriBackend {
     // fwAtAnchor hands over a solve already done at F_STATIC_MAX.
     _eigenBias(mode, st, phiEps, eps_eff_static, fwAtAnchor = null) {
         if (!this._eigenBiasCache || this._eigenBiasCache.mesh !== this.mesh)
-            this._eigenBiasCache = { mesh: this.mesh, byMode: {}, fill: {} };
+            this._eigenBiasCache = { mesh: this.mesh, byMode: {}, fill: {}, fw: {}, z: {} };
         const cache = this._eigenBiasCache.byMode;
         if (cache[mode] !== undefined) return cache[mode];
         // Safety net: walk up to 1 GHz if the anchor solve returns no quasi-TEM candidate.
@@ -2940,7 +3054,7 @@ export class TriBackend {
                 reasons.push(`${label}: ε_eff=${fw.eps.toFixed(3)} is ${((b - 1) * 100).toFixed(1)}% off the static ε_eff=${eps_eff_static.toFixed(3)}, not a discretization bias`);
                 return false;
             }
-            bias = b; this._eigenBiasCache.fill[mode] = fw.lossFill; return true;
+            bias = b; this._eigenBiasCache.fill[mode] = fw.lossFill; this._eigenBiasCache.fw[mode] = { ...fw, f: fa }; return true;
         };
         if (fwAtAnchor) ok = accept(fwAtAnchor, null, F_STATIC_MAX);
         for (const fa of (fwAtAnchor ? ANCHORS.slice(1) : ANCHORS)) {
@@ -2954,6 +3068,7 @@ export class TriBackend {
             if (ok && st.disp && !fw.ambiguous && !this.solver.use_causal_materials) {
                 dispersionInsert(st.disp, fa, fw.eps);
                 if (st.disp.g) dispersionInsert(st.disp.g, fa, 1);
+                if (st.disp.z) dispersionInsert(st.disp.z, fa, 1);
             }
         }
         if (!ok) {
@@ -3111,6 +3226,11 @@ export class TriBackend {
         //                    point, smooth across frequency. ("Full-wave (perturbation)").
         //   'static'       — static-field perturbation only (no SIBC blend).
         const lossMethod = this.opts.lossMethod ?? 'auto';
+        // Impedance definition of the mode above the quasi-static range: 'static' keeps
+        // the vacuum inductance (Z0 falls as 1 / sqrt(eps_eff)), 'pi' and 'pv' take the
+        // power-current and power-voltage impedance of the eigenmode. An asymmetric
+        // pair keeps 'static': its [L] and [C] matrices come from the static solve.
+        const zDef = this._modalPhys ? 'static' : (s.z0_definition ?? 'static');
         // MQS applicability, hoisted ABOVE the eigensolve: the MQS loss path consumes
         // only the scalar eps_d from the full-wave solve (never the eigenvector), which
         // is what makes the dispersion-cache fast path below safe on that path. MQS
@@ -3179,7 +3299,7 @@ export class TriBackend {
                 'transition and at conductor corners.' },
                 w => ['pert-shape', 'mqs-no-interior', 'mqs-perturbation'].includes(w.type));
         }
-        let eps_d = eps_eff_static, fw = null, eigen_bias = 1, gDisp = 1;
+        let eps_d = eps_eff_static, fw = null, eigen_bias = 1, gDisp = 1, zDisp = 1;
         if (f >= F_STATIC_MAX) {
             // The eigensolve is seeded with the static field, not the eigenvector of the
             // previous frequency, so the pick does not depend on the order of the sweep
@@ -3197,17 +3317,22 @@ export class TriBackend {
             // the neighbouring anchors pass dispTol (dispersionInterp). The perturbation
             // path needs the eigenvector and always solves.
             const dispTol = this.opts.dispTol ?? 1e-3;
-            const dc = useMQS ? (st.disp || (st.disp = { xs: [], ys: [], g: { xs: [], ys: [] } })) : null;
+            const dc = useMQS ? (st.disp || (st.disp = { xs: [], ys: [], g: { xs: [], ys: [] }, z: { xs: [], ys: [] } })) : null;
+            // dc.z: the impedance factor of the chosen definition at the same anchors.
+            if (dc && dc.zDef !== zDef) { dc.zDef = zDef; dc.z = { xs: [], ys: [] }; }
             // dc.g: the dispersion of the dielectric loss at the same anchors (gDisp below).
             const lossy = W_loss > 0 || hasConductiveDielectric(s.dielectrics);
             let epsI = dc && !(slot && !('fw' in slot)) ? dispersionInterp(dc, f, dispTol) : null;
             const gI = epsI !== null && lossy ? dispersionInterp(dc.g, f, 5 * dispTol) : null;
             if (lossy && gI === null) epsI = null;
+            const zI = epsI !== null && zDef !== 'static' ? dispersionInterp(dc.z, f, 5 * dispTol) : null;
+            if (zDef !== 'static' && zI === null) epsI = null;
             // Raw eigenvalue (exact or interpolated); anchored to the static solve below.
             let haveEigen = false;
             if (epsI !== null) {
                 eps_d = epsI; haveEigen = true;
                 if (gI !== null) gDisp = gI;
+                if (zI !== null) zDisp = zI;
             } else {
             let fwErr = null;
             ({ fw, fwErr } = this._eigenPick(st, f, phiEps, eps_eff_static, dc ? dispersionNearest(dc, f) : null));
@@ -3270,6 +3395,25 @@ export class TriBackend {
                         if (dc) dispersionInsert(dc.g, f, g);
                     }
                 }
+                // Impedance of the mode in the chosen definition against that of the
+                // anchor mode, over the 1 / sqrt(eps) the static inductance gives.
+                const fw0 = this._eigenBiasCache.fw[mode];
+                if (zDef !== 'static' && fw && fw.eps > 0 && !fw.ambiguous && fw0) {
+                    const zc = this._eigenBiasCache.z;
+                    const key = `${mode} ${zDef}`;
+                    const path = zDef === 'pv' ? (st.vPath !== undefined && st.vPathMesh === mesh ? st.vPath
+                        : (st.vPathMesh = mesh, st.vPath = voltagePath(mesh, fm, st.phiAir, cr))) : null;
+                    const zOf = (m, fq) => modeImpedance(mesh, fm, m, fq, st.phiAir, mesh.epsMap, zDef, path);
+                    zc[key] ??= zOf(fw0, fw0.f);
+                    const z = zOf(fw, f) / zc[key] * Math.sqrt(fw.eps / fw0.eps);
+                    if (z > 0 && Number.isFinite(z)) {
+                        zDisp = z;
+                        if (dc) dispersionInsert(dc.z, f, z);
+                    } else this._warnOnce({ type: 'z0-definition', mode, freq: f, message:
+                        `${mode} mode: the ${zDef === 'pv' ? 'power-voltage' : 'power-current'} impedance could not be evaluated` +
+                        `${zDef === 'pv' && !path ? ' (no ground to take the voltage to)' : ''}. Z0 keeps the static inductance.` },
+                        w => w.type === 'z0-definition' && w.mode === mode);
+                }
                 // Grounds that float on an inhomogeneous fill (a stripline whose cover
                 // differs from the substrate, open sides) let the mode drive the
                 // parallel-plate wave between them. Its lateral tail sets eps_eff at
@@ -3316,9 +3460,9 @@ export class TriBackend {
             eps_d *= cd.C / (eps_eff_static * C0f);
             G = cd.G * gDisp;
         }
-        const C = eps_d * C0f;
-        const L_external = 1 / (c0 * c0 * C0f);
-        const Z0 = 1 / (c0 * C0f * Math.sqrt(eps_d));
+        let C = eps_d * C0f;
+        let L_external = 1 / (c0 * c0 * C0f);
+        let Z0 = 1 / (c0 * C0f * Math.sqrt(eps_d));
 
         // Conductor loss → R_total and the internal inductance L_internal (which adds
         // the conductor-roughness/skin ΔL to the phase ε_eff). ε_eff stays anchored to
@@ -3838,6 +3982,12 @@ export class TriBackend {
         // Reported eps_eff = phase ε_eff = (β/k0)², β = Im γ of the RLGC line, as on the
         // FDM backend and the interpolating sweep. It differs from c²·L·C once R/ωL or
         // G/ωC is not small (thin on-chip lines, very lossy substrates).
+        // Impedance definition: Z and Y of the line scaled by zDisp and its inverse. The
+        // propagation constant and the attenuation are those of the mode either way.
+        if (zDisp !== 1) {
+            R_total *= zDisp; L_internal *= zDisp; L_external *= zDisp;
+            G /= zDisp; C /= zDisp; Z0 *= zDisp;
+        }
         const L_total = L_external + L_internal;
         let Zc, eps_eff;
         if (f > 0) {

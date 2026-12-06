@@ -242,6 +242,7 @@ export function buildSolverFromParams(p, onError = null) {
         // Store causal materials option on solver
         if (solver) {
             solver.use_causal_materials = p.use_causal_materials;
+            solver.z0_definition = p.z0_definition || 'static';
             // Some media have no quasi-static implementation.
             // Force the full-wave backend. The UI disables the option and the
             // constructors throw, but a stale link can still arrive with 'rectilinear'.

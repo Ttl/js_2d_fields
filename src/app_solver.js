@@ -230,6 +230,7 @@ const DEFAULT_SETTINGS = {
     sparam_length: 10, // mm
     sparam_z_ref: 50,
     use_causal_materials: 1,
+    z0_definition: 'static',  // full-wave impedance definition: static | pi | pv
     interp_sweep: 1,
     interp_tolerance: 0.5,
     // Modes tab (eigenmode viewer)
@@ -353,6 +354,7 @@ const SETTINGS_FIELDS = [
     ['sparam_length', 'sparam-length', 'unit', 's'],
     ['sparam_z_ref', 'sparam-z-ref', 'num', 's'],
     ['use_causal_materials', 'chk_causal_materials', 'chk', 'sph'],
+    ['z0_definition', 'sel_z0_definition', 'text', 'sph'],
     ['interp_sweep', 'chk_interp_sweep', 'chk', 's'],
     ['interp_tolerance', 'interp_tolerance', 'float', 's'],
     ['modes_freq', 'modes-freq', 'unit', 's'],
