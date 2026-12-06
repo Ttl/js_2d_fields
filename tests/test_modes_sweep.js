@@ -93,4 +93,21 @@ console.log('-- boxed microstrip, half domain, causal materials');
 console.log('-- open microstrip, shrunken domain');
 await against('open', mk(ms, false), lin(2e9, 100e9, 26), { shrinkDomain: true }, [0, 8, 17, 25]);
 
+// A mode the first small basis barely holds is far off there and a mode once the basis
+// has grown: a point evaluated early must not keep a hole in the curve.
+console.log('-- boxed microstrip to 150 GHz: curves without holes');
+{
+    const s = mk({ ...ms, epsilon_r: 4.7, tan_delta: 0.015, enclosure_width: 2e-3, enclosure_height: 1e-3, boundaries: ['gnd', 'gnd', 'gnd', 'gnd'], freq: 150e9 }, false);
+    const freqs = lin(1e9, 150e9, 76);
+    const r = await quiet(() => s.sweepModes(freqs, 6, null, {}));
+    const holes = [];
+    for (const t of r.tracks || []) {
+        const have = t.eps.map(e => e != null), a = have.indexOf(true), b = have.lastIndexOf(true);
+        for (let i = a; i <= b; i++) if (!have[i]) holes.push((freqs[i] / 1e9).toFixed(1));
+    }
+    check('no curve has a hole', !r.error && r.tracks.length >= 4 && holes.length === 0,
+        r.error || `${r.tracks.length} curves, holes at ${holes.join(', ') || 'none'} GHz`);
+    check('the quasi-TEM curve has every point', !r.error && r.tracks.some(t => t.eps.every(e => e != null)));
+}
+
 done();

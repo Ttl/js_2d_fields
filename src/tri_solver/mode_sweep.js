@@ -289,12 +289,13 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
     const halfHeld = (i, ev) => anchors.get(i) === 2 ? 0
         : Math.max(0, ...ev.filter(c => c.res > tol && c.res < HALF).map(c => c.res));
     const evs = new Array(nf).fill(null);
+    const evN = new Array(nf).fill(0);   // basis size evs[i] was evaluated on
     // Add anchors until no point of the set holds a half-held pair. The accepted pairs
     // of a point stay valid in a grown basis: only the open points are evaluated again.
     const settle = set => {
         let todo = set.filter(i => !evs[i]);
         for (;;) {
-            for (const i of todo) evs[i] = evalPoint(i);
+            for (const i of todo) { evs[i] = evalPoint(i); evN[i] = rp.n; }
             let worst = 0, at = -1;
             const open = [];
             for (const i of set) {
@@ -315,7 +316,17 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
     const nTrain = Math.min(nf, 16);
     const train = [...new Set(Array.from({ length: nTrain }, (_, k) => Math.round(k * (nf - 1) / Math.max(1, nTrain - 1))))];
     settle(train);
-    const unresolved = !settle(Array.from({ length: nf }, (_, i) => i));
+    const all = Array.from({ length: nf }, (_, i) => i);
+    let unresolved = !settle(all);
+    // A mode the basis barely holds shows as a pair far off, which is no reason for an
+    // anchor, and is a mode once the basis has grown. Points last evaluated on a smaller
+    // basis are evaluated again until none is left.
+    while (!unresolved) {
+        const stale = all.filter(i => evN[i] < rp.n && anchors.get(i) !== 2);
+        if (!stale.length) break;
+        for (const i of stale) evs[i] = null;
+        unresolved = !settle(all);
+    }
     const points = evs.map(ev => ev.filter(c => c.res <= tol).sort((a, b) => b.e - a.e).slice(0, cap));
     // Follow each mode along the sweep by the overlap of its reduced coordinates (the
     // basis is orthonormal and only grows, so shorter coordinates are zero-padded).
