@@ -1,5 +1,6 @@
 // Full-wave Z0 definition (solver.z0_definition): 'static' keeps the vacuum inductance,
-// 'pi' and 'pv' take the power-current and power-voltage impedance of the eigenmode.
+// 'pi', 'pv' and 'vi' take the power-current, power-voltage and voltage-current
+// impedance of the eigenmode.
 // The definition renormalizes the line: the propagation constant, eps_eff and the
 // attenuation must not move, the definitions must meet at low frequency, and the
 // microstrip impedance must rise with frequency for 'pi' and more for 'pv'.
@@ -40,6 +41,9 @@ console.log('-- microstrip');
     const up = (r) => z(r, 4) / z(r, 0) - 1;
     check('power-current Z0 rises 3 to 9 % by 60 GHz', up(pi) > 0.03 && up(pi) < 0.09, `${(up(pi) * 100).toFixed(2)} %`);
     check('power-voltage Z0 rises more, 12 to 25 %', up(pv) > 0.12 && up(pv) < 0.25, `${(up(pv) * 100).toFixed(2)} %`);
+    const vi = await run({}, 'vi');
+    check('voltage-current Z0 is the geometric mean of the two (0.01 %)', FREQS.every((f, i) => rel(z(vi, i), Math.sqrt(z(pi, i) * z(pv, i))) < 1e-4),
+        `60 GHz: ${z(vi, 4).toFixed(3)} ohm`);
     check('Zc follows Z0', rel(pi.out[4][0].Zc.re / st.out[4][0].Zc.re, z(pi, 4) / z(st, 4)) < 1e-9);
     // A finer mesh gives the same impedance.
     const tight = { energy_tol: 0.001, max_nodes: 60000 };

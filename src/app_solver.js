@@ -230,7 +230,7 @@ const DEFAULT_SETTINGS = {
     sparam_length: 10, // mm
     sparam_z_ref: 50,
     use_causal_materials: 1,
-    z0_definition: 'static',  // full-wave impedance definition: static | pi | pv
+    z0_definition: 'static',  // full-wave impedance definition: static | pi | pv | vi
     interp_sweep: 1,
     interp_tolerance: 0.5,
     // Modes tab (eigenmode viewer)

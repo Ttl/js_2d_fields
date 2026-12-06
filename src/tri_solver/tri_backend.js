@@ -855,6 +855,7 @@ function voltagePath(mesh, fm, w, condRect) {
 // on the conductor nodes, tested with w: int grad w . (et + grad ez) - k^2 int eps w ez.
 // Neither integrates a field on the conductor surface.
 // 'pv', power-voltage: |V|^2 / (2 P), V the integral of Et along `path`.
+// 'vi', voltage-current: |V| / |I|, the geometric mean of the two.
 function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
     const { nodes, tris, triEdges, triSigns, nTris } = mesh;
     const { edgeF, faceF, nodeF, edgeNodeF } = fm;
@@ -887,7 +888,7 @@ function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
             for (let j = 0; j < 6; j++) { const a = m.Dzt[j * 8 + i]; sr += a * ezR[j]; si += a * ezI[j]; }
             pt += etR[i] * sr + etI[i] * si;
         }
-        if (def !== 'pi') continue;
+        if (def === 'pv') continue;
         const ke = k2 * epsMap[t].re;
         for (let i = 0; i < 6; i++) {
             if (wl[i] === 0) continue;
@@ -897,7 +898,8 @@ function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
             rRe += wl[i] * sr; rIm += wl[i] * si;
         }
     }
-    if (def === 'pi') return omu * pt / (beta * (rRe * rRe + rIm * rIm));
+    const zpi = omu * pt / (beta * (rRe * rRe + rIm * rIm));
+    if (def === 'pi') return zpi;
     if (!path) return NaN;
     // Midpoint rule along the path, the ends pulled in off the conductor faces.
     const { locate } = buildLocator(mesh);
@@ -912,7 +914,8 @@ function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
         const e = evalFieldsAtPoint(t, x, y, mesh, fm, vRe, vIm);
         vr += e.exr * (x1 - x0) + e.eyr * (y1 - y0); vi += e.exi * (x1 - x0) + e.eyi * (y1 - y0);
     }
-    return (vr * vr + vi * vi) / (n * n) * omu / (beta * pt);
+    const zpv = (vr * vr + vi * vi) / (n * n) * omu / (beta * pt);
+    return def === 'vi' ? Math.sqrt(zpv * zpi) : zpv;
 }
 
 // Imaginary part of eps_eff of a mode with the loss filling factors `fill` on lossMap,
@@ -3227,8 +3230,8 @@ export class TriBackend {
         //   'static'       — static-field perturbation only (no SIBC blend).
         const lossMethod = this.opts.lossMethod ?? 'auto';
         // Impedance definition of the mode above the quasi-static range: 'static' keeps
-        // the vacuum inductance (Z0 falls as 1 / sqrt(eps_eff)), 'pi' and 'pv' take the
-        // power-current and power-voltage impedance of the eigenmode. An asymmetric
+        // the vacuum inductance (Z0 falls as 1 / sqrt(eps_eff)), 'pi', 'pv' and 'vi' take the
+        // power-current, power-voltage and voltage-current impedance of the eigenmode. An asymmetric
         // pair keeps 'static': its [L] and [C] matrices come from the static solve.
         const zDef = this._modalPhys ? 'static' : (s.z0_definition ?? 'static');
         // MQS applicability, hoisted ABOVE the eigensolve: the MQS loss path consumes
@@ -3401,7 +3404,7 @@ export class TriBackend {
                 if (zDef !== 'static' && fw && fw.eps > 0 && !fw.ambiguous && fw0) {
                     const zc = this._eigenBiasCache.z;
                     const key = `${mode} ${zDef}`;
-                    const path = zDef === 'pv' ? (st.vPath !== undefined && st.vPathMesh === mesh ? st.vPath
+                    const path = zDef !== 'pi' ? (st.vPath !== undefined && st.vPathMesh === mesh ? st.vPath
                         : (st.vPathMesh = mesh, st.vPath = voltagePath(mesh, fm, st.phiAir, cr))) : null;
                     const zOf = (m, fq) => modeImpedance(mesh, fm, m, fq, st.phiAir, mesh.epsMap, zDef, path);
                     zc[key] ??= zOf(fw0, fw0.f);
@@ -3410,8 +3413,8 @@ export class TriBackend {
                         zDisp = z;
                         if (dc) dispersionInsert(dc.z, f, z);
                     } else this._warnOnce({ type: 'z0-definition', mode, freq: f, message:
-                        `${mode} mode: the ${zDef === 'pv' ? 'power-voltage' : 'power-current'} impedance could not be evaluated` +
-                        `${zDef === 'pv' && !path ? ' (no ground to take the voltage to)' : ''}. Z0 keeps the static inductance.` },
+                        `${mode} mode: the ${{ pv: 'power-voltage', pi: 'power-current', vi: 'voltage-current' }[zDef]} impedance could not be evaluated` +
+                        `${zDef !== 'pi' && !path ? ' (no ground to take the voltage to)' : ''}. Z0 keeps the static inductance.` },
                         w => w.type === 'z0-definition' && w.mode === mode);
                 }
                 // Grounds that float on an inhomogeneous fill (a stripline whose cover
