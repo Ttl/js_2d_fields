@@ -78,7 +78,7 @@ if (nRows >= 3) {
 
 // Sweep: the dispersion plot appears, and a click on it lists another frequency
 // without a new solve.
-let sweepOk = false;
+let sweepOk = false, csvOk = false;
 await page.evaluate(() => {
     document.getElementById('modes-sweep-start').value = '5 GHz';
     document.getElementById('modes-sweep-stop').value = '60 GHz';
@@ -118,6 +118,20 @@ try {
             inside: plot.querySelector('.svg-container').getBoundingClientRect().bottom <= plot.getBoundingClientRect().bottom + 1 };
     }, last);
     console.log('row click:', JSON.stringify(rowClick));
+    // Export CSV: one row per sweep frequency, three columns per curve.
+    // The file is a Blob handed to a download link: keep the Blob and read it here.
+    const csv = await page.evaluate(async () => {
+        let blob = null;
+        const create = URL.createObjectURL;
+        URL.createObjectURL = b => { blob = b; return create.call(URL, b); };
+        try { document.getElementById('btn-export-modes').click(); } finally { URL.createObjectURL = create; }
+        return { lines: blob ? (await blob.text()).trim().split('\n').map(l => l.split(',')) : [] };
+    });
+    csvOk = csv.lines.length === 24 && csv.lines[0][0] === 'Freq_Hz'
+        && csv.lines[0].length === 1 + 3 * before.curves && /^mode0.*_eps_eff$/.test(csv.lines[0][1])
+        && Number(csv.lines[1][0]) === 5e9 && Number(csv.lines[23][0]) === 60e9
+        && csv.lines.slice(1).every(l => l.length === csv.lines[0].length) && csv.lines.slice(1).some(l => Number(l[1]) > 1 && Number(l[2]) > 0);
+    console.log('sweep csv:', csv.lines[0].join(','), '|', csv.lines[23].join(','), csvOk);
     const rowOk = rowClick.selected && rowClick.wide === 1 && rowClick.inside && rowClick.title.startsWith(`Mode ${last} `);
     await page.evaluate(() => {
         const el = document.getElementById('modes-freq');
@@ -132,7 +146,7 @@ try {
         mesh: !!document.getElementById('modes-plot')._modesMesh,
     }));
     console.log('sweep:', JSON.stringify(before), '-> 10 GHz', JSON.stringify(after));
-    sweepOk = rowOk && before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps
+    sweepOk = rowOk && csvOk && before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps
         && att.total && att.cond && att.diel && att.cells.every(c => parseFloat(c) > 0);
 } catch (e) { console.log('sweep failed:', e.message); }
 console.log('mode sweep plots and lists a clicked frequency:', sweepOk);

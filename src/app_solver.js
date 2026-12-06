@@ -1472,9 +1472,10 @@ async function runModesSolve() {
 function modesRange() {
     const f0 = getInputValue('modes-sweep-start'), f1 = getInputValue('modes-sweep-stop');
     let n = parseInt(document.getElementById('modes-sweep-points').value);
-    if (!isFinite(f0) || !isFinite(f1) || f0 <= 0 || f1 < f0) return null;
     if (!isFinite(n)) n = 101;
     n = Math.min(Math.max(n, 1), 1001);
+    // One point is the Start frequency, whatever Stop reads.
+    if (!isFinite(f0) || f0 <= 0 || (n > 1 && !(f1 >= f0))) return null;
     return { f0, f1, n, single: n === 1 || f1 === f0 };
 }
 const modesRangeKey = () => { const r = modesRange(); return r ? (r.single ? `${r.f0}` : `${r.f0} ${r.f1} ${r.n}`) : null; };
@@ -1637,6 +1638,8 @@ function fmtAlpha(a) {
 function renderModesTable() {
     const container = document.getElementById('modes-list');
     if (!container) return;
+    const exportBtn = document.getElementById('btn-export-modes');
+    if (exportBtn) exportBtn.disabled = !(modesSweep || (modesResult && modesResult.modes && modesResult.modes.length));
     if (!modesResult || !modesResult.modes || !modesResult.modes.length) {
         container.innerHTML = '<p style="color:var(--text-muted); font-size:0.85em; padding:8px;">No modes to display.</p>';
         return;
@@ -1645,7 +1648,7 @@ function renderModesTable() {
     // Symmetry-plane wall of a half-domain solve: magnetic (even) or electric (odd).
     const hasParity = modesResult.modes.some(m => m.parity);
     let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th>'
-        + '<th title="Change of the effective permittivity over the last mesh refinement pass">&Delta; pass</th><th>overlap</th>'
+        + '<th title="Change of the effective permittivity over the last mesh refinement pass. In a sweep the mesh is refined at the Stop frequency and the change of the curve there is listed.">&Delta; pass</th><th>overlap</th>'
         + '<th title="Conductor attenuation in dB/m: surface-impedance loss of the mode on the conductor faces and the grounded walls">&alpha;<sub>c</sub></th>'
         + '<th title="Dielectric attenuation in dB/m">&alpha;<sub>d</sub></th>'
         + (hasParity ? '<th title="Wall on the symmetry plane: magnetic (even) or electric (odd)">sym</th>' : '')
@@ -1666,6 +1669,34 @@ function renderModesTable() {
     container.querySelectorAll('tr[data-idx]').forEach(tr =>
         tr.addEventListener('click', () => selectMode(parseInt(tr.dataset.idx))));
     highlightSelectedMode();
+}
+
+// CSV of the solved modes. A sweep gives one row per frequency with eps_eff and the
+// attenuation of every curve (empty below the cutoff of a mode), a single frequency
+// one row per mode.
+function modesCsv() {
+    const num = v => v == null || !Number.isFinite(v) ? '' : v;
+    if (modesSweep) {
+        const tr = modesSweep.tracks;
+        const name = (t, k) => `mode${k}${t.parity ? '_' + t.parity : ''}${t.status === 'propagating' ? '' : '_' + t.status}`;
+        const header = ['Freq_Hz', ...tr.flatMap((t, k) => [`${name(t, k)}_eps_eff`,
+            `${name(t, k)}_conductor_loss_dBpm`, `${name(t, k)}_dielectric_loss_dBpm`])];
+        const rows = modesSweep.freqs.map((f, i) => [f, ...tr.flatMap(t =>
+            [num(t.eps[i]), num(t.alpha_c && t.alpha_c[i]), num(t.alpha_d && t.alpha_d[i])])]);
+        return [header, ...rows].map(r => r.join(',')).join('\n') + '\n';
+    }
+    if (!modesResult || !modesResult.modes || !modesResult.modes.length) return null;
+    const header = ['Freq_Hz', 'mode', 'status', 'symmetry', 'eps_eff', 'overlap', 'conductor_loss_dBpm', 'dielectric_loss_dBpm'];
+    const rows = modesResult.modes.map((m, i) => [lastModesFrequency, i, m.status, m.parity || '', num(m.eps_eff), num(m.overlap),
+        num(m.alpha_c), num(m.alpha_d)]);
+    return [header, ...rows].map(r => r.join(',')).join('\n') + '\n';
+}
+
+function exportModesCsv() {
+    const csv = isSolvingModes ? null : modesCsv();
+    if (!csv) { log(isSolvingModes ? 'Cannot export while the modes are being solved.' : 'No modes to export. Solve Modes first.'); return; }
+    downloadFile(csv, 'modes.csv', 'text/csv');
+    log('Exported modes.csv');
 }
 
 function highlightSelectedMode() {
@@ -2890,6 +2921,7 @@ function bindEvents() {
         });
     }
     document.getElementById('modes-sweep-quantity')?.addEventListener('change', renderModesSweepPlot);
+    document.getElementById('btn-export-modes')?.addEventListener('click', exportModesCsv);
 
     // Plot options redraw the solved fields.
     const redrawFields = () => { if (solver && solver.solution_valid) draw(); };

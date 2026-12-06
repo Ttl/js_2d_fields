@@ -4966,7 +4966,15 @@ export class TriBackend {
             for (const m of r.modes || []) {
                 if (m.track != null && tracks[m.track].last === i) tracks[m.track].status = m.status;
             }
-            if (i === nf - 1) warnings.push(...(r.warnings || []));
+            if (i === nf - 1) {
+                warnings.push(...(r.warnings || []));
+                // The mesh was refined at the highest frequency: the change of each
+                // curve over the last pass there is listed with it at every frequency.
+                // The passes hold the continuum modes as propagating ones.
+                const top = (r.modes || []).map(m => ({ ...m, status: m.status === 'continuum' ? 'propagating' : m.status }));
+                this._modesEpsChange(top);
+                this._sweep.change = new Map(top.filter(m => m.eps_change != null).map(m => [m.track, m.eps_change]));
+            }
         }
         if (pencils.some(P => P.sw.unresolved)) {
             warnings.push({ type: 'sweep-unresolved', message:
@@ -4992,7 +5000,8 @@ export class TriBackend {
     }
 
     // The modes of the last sweep at freqs[i], as solveModes returns them (each with
-    // the index `track` of its curve), held for getModeField().
+    // the index `track` of its curve), held for getModeField(). Their eps_change is
+    // that of the curve at the highest frequency of the sweep, where the mesh was refined.
     inspectSweep(i) {
         const sw = this._sweep;
         if (!sw || !(i >= 0 && i < sw.freqs.length)) return { modes: [], nconv: 0, error: 'No mode sweep to inspect.' };
@@ -5011,7 +5020,9 @@ export class TriBackend {
                         status: spurious(m.e, P.fm, sm.vRe, sm.vIm) ? 'spurious' : 'propagating', parity: P.parity, fm: P.fm };
                 }) };
         });
-        return { ...this._modesFinish(f, sw.nev, { abc: sw.abc, k2, solves }, false), freq: f };
+        const out = this._modesFinish(f, sw.nev, { abc: sw.abc, k2, solves }, false);
+        if (sw.change) for (const m of out.modes) m.eps_change = sw.change.get(m.track) ?? null;
+        return { ...out, freq: f };
     }
 
     // Modes-solve part of a refinement pass: the propagating modes at the Modes frequency

@@ -108,6 +108,13 @@ console.log('-- boxed microstrip to 150 GHz: curves without holes');
     check('no curve has a hole', !r.error && r.tracks.length >= 4 && holes.length === 0,
         r.error || `${r.tracks.length} curves, holes at ${holes.join(', ') || 'none'} GHz`);
     check('the quasi-TEM curve has every point', !r.error && r.tracks.some(t => t.eps.every(e => e != null)));
+    // The change over the last refinement pass (at the top frequency) is listed with
+    // each curve at every frequency.
+    const top = s.inspectModeSweep(freqs.length - 1).modes, low = s.inspectModeSweep(5).modes;
+    const chg = new Map(top.map(m => [m.track, m.eps_change]));
+    check('modes of a sweep point carry the refinement change of their curve',
+        top.length >= 4 && top.every(m => m.eps_change > 0 && m.eps_change < 0.1) && low.length >= 1 && low.every(m => m.eps_change === chg.get(m.track)),
+        top.map(m => m.eps_change == null ? '-' : m.eps_change.toExponential(0)).join(' '));
 }
 
 done();
