@@ -48,6 +48,7 @@ import { checkMeshQuality } from './tri_mesh.js';
 // for the dispersive effective permittivity, anchored to the static solve at
 // this frequency (see TriBackend._eigenBias) so the two agree at the switch.
 const F_STATIC_MAX = 100e6;
+const Z0_DEFS = Object.keys(Z0_DEFINITIONS);
 import { calculate_Zrough, calculate_Zrough_layered, slabCoth, SPREAD_U_MIN, spreadBlendWeight,
     spreadWidthFloor } from '../surface_roughness.js';
 import { resampleStatic, resampleModeField, buildGridFromMesh, buildLocator, surfaceCurrentPoints, sampleMqsCurrent,
@@ -60,7 +61,7 @@ import { buildPhysicalRLGC } from '../sparameters.js';
 import { djordjevic_sarkar, causalModelWarning } from '../djordjevic_sarkar.js';
 import { hasConductiveDielectric, conductiveOmega, conductiveDielectricWarning, dcConductance,
     dcConductanceMatrix } from '../conductive_dielectric.js';
-import { dcLineLimit, lineAttenuation } from '../line_params.js';
+import { dcLineLimit, lineAttenuation, Z0_DEFINITIONS } from '../line_params.js';
 
 const c0 = 299792458;
 const eps0 = 8.854187817e-12;
@@ -856,7 +857,8 @@ function voltagePath(mesh, fm, w, condRect) {
 // Neither integrates a field on the conductor surface.
 // 'pv', power-voltage: |V|^2 / (2 P), V the integral of Et along `path`.
 // 'vi', voltage-current: |V| / |I|, the geometric mean of the two.
-function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
+// Returns { pi, pv, vi }, pv and vi NaN without a path or with one that leaves the mesh.
+function modeImpedance(mesh, fm, fw, f, w, epsMap, path) {
     const { nodes, tris, triEdges, triSigns, nTris } = mesh;
     const { edgeF, faceF, nodeF, edgeNodeF } = fm;
     const { lzOff, lzEdgeMidOff } = getLzOffsets(fm);
@@ -888,7 +890,6 @@ function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
             for (let j = 0; j < 6; j++) { const a = m.Dzt[j * 8 + i]; sr += a * ezR[j]; si += a * ezI[j]; }
             pt += etR[i] * sr + etI[i] * si;
         }
-        if (def === 'pv') continue;
         const ke = k2 * epsMap[t].re;
         for (let i = 0; i < 6; i++) {
             if (wl[i] === 0) continue;
@@ -899,8 +900,8 @@ function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
         }
     }
     const zpi = omu * pt / (beta * (rRe * rRe + rIm * rIm));
-    if (def === 'pi') return zpi;
-    if (!path) return NaN;
+    const out = { pi: zpi, pv: NaN, vi: NaN };
+    if (!path) return out;
     // Midpoint rule along the path, the ends pulled in off the conductor faces.
     const { locate } = buildLocator(mesh);
     const [x0, y0, x1, y1] = path, n = 200;
@@ -910,12 +911,13 @@ function modeImpedance(mesh, fm, fw, f, w, epsMap, def, path) {
         let t = locate(x, y);
         // On a domain edge (symmetry plane) the point is located just inside.
         if (t < 0) t = locate(x + 1e-9 * Math.hypot(x1 - x0, y1 - y0), y);
-        if (t < 0 || faceF[2 * t] < 0) return NaN;
+        if (t < 0 || faceF[2 * t] < 0) return out;
         const e = evalFieldsAtPoint(t, x, y, mesh, fm, vRe, vIm);
         vr += e.exr * (x1 - x0) + e.eyr * (y1 - y0); vi += e.exi * (x1 - x0) + e.eyi * (y1 - y0);
     }
-    const zpv = (vr * vr + vi * vi) / (n * n) * omu / (beta * pt);
-    return def === 'vi' ? Math.sqrt(zpv * zpi) : zpv;
+    out.pv = (vr * vr + vi * vi) / (n * n) * omu / (beta * pt);
+    out.vi = Math.sqrt(out.pv * zpi);
+    return out;
 }
 
 // Imaginary part of eps_eff of a mode with the loss filling factors `fill` on lossMap,
@@ -3071,7 +3073,7 @@ export class TriBackend {
             if (ok && st.disp && !fw.ambiguous && !this.solver.use_causal_materials) {
                 dispersionInsert(st.disp, fa, fw.eps);
                 if (st.disp.g) dispersionInsert(st.disp.g, fa, 1);
-                if (st.disp.z) dispersionInsert(st.disp.z, fa, 1);
+                if (st.disp.z) for (const d of Z0_DEFS) dispersionInsert(st.disp.z[d], fa, 1);
             }
         }
         if (!ok) {
@@ -3233,7 +3235,11 @@ export class TriBackend {
         // the vacuum inductance (Z0 falls as 1 / sqrt(eps_eff)), 'pi', 'pv' and 'vi' take the
         // power-current, power-voltage and voltage-current impedance of the eigenmode. An asymmetric
         // pair keeps 'static': its [L] and [C] matrices come from the static solve.
+        // zFac holds the impedance in each of the three over the static one, so a result
+        // can change definition without a solve (applyZ0Definition). They are 1 in the
+        // quasi-static range.
         const zDef = this._modalPhys ? 'static' : (s.z0_definition ?? 'static');
+        let zFac = this._modalPhys ? null : f >= F_STATIC_MAX ? {} : { pi: 1, pv: 1, vi: 1 };
         // MQS applicability, hoisted ABOVE the eigensolve: the MQS loss path consumes
         // only the scalar eps_d from the full-wave solve (never the eigenvector), which
         // is what makes the dispersion-cache fast path below safe on that path. MQS
@@ -3320,22 +3326,28 @@ export class TriBackend {
             // the neighbouring anchors pass dispTol (dispersionInterp). The perturbation
             // path needs the eigenvector and always solves.
             const dispTol = this.opts.dispTol ?? 1e-3;
-            const dc = useMQS ? (st.disp || (st.disp = { xs: [], ys: [], g: { xs: [], ys: [] }, z: { xs: [], ys: [] } })) : null;
-            // dc.z: the impedance factor of the chosen definition at the same anchors.
-            if (dc && dc.zDef !== zDef) { dc.zDef = zDef; dc.z = { xs: [], ys: [] }; }
+            const dc = useMQS ? (st.disp || (st.disp = { xs: [], ys: [], g: { xs: [], ys: [] },
+                z: Object.fromEntries(Z0_DEFS.map(d => [d, { xs: [], ys: [] }])), zBad: {} })) : null;
+            // dc.z: the impedance factors at the same anchors. dc.zBad: the definitions
+            // that could not be evaluated at one of them.
             // dc.g: the dispersion of the dielectric loss at the same anchors (gDisp below).
             const lossy = W_loss > 0 || hasConductiveDielectric(s.dielectrics);
             let epsI = dc && !(slot && !('fw' in slot)) ? dispersionInterp(dc, f, dispTol) : null;
             const gI = epsI !== null && lossy ? dispersionInterp(dc.g, f, 5 * dispTol) : null;
             if (lossy && gI === null) epsI = null;
-            const zI = epsI !== null && zDef !== 'static' ? dispersionInterp(dc.z, f, 5 * dispTol) : null;
-            if (zDef !== 'static' && zI === null) epsI = null;
+            const zI = {};
+            if (zFac) for (const d of Z0_DEFS) {
+                if (epsI === null) break;
+                if (dc.zBad[d]) continue;
+                zI[d] = dispersionInterp(dc.z[d], f, 5 * dispTol);
+                if (zI[d] === null) epsI = null;
+            }
             // Raw eigenvalue (exact or interpolated); anchored to the static solve below.
             let haveEigen = false;
             if (epsI !== null) {
                 eps_d = epsI; haveEigen = true;
                 if (gI !== null) gDisp = gI;
-                if (zI !== null) zDisp = zI;
+                if (zFac) zFac = zI;
             } else {
             let fwErr = null;
             ({ fw, fwErr } = this._eigenPick(st, f, phiEps, eps_eff_static, dc ? dispersionNearest(dc, f) : null));
@@ -3401,19 +3413,22 @@ export class TriBackend {
                 // Impedance of the mode in the chosen definition against that of the
                 // anchor mode, over the 1 / sqrt(eps) the static inductance gives.
                 const fw0 = this._eigenBiasCache.fw[mode];
-                if (zDef !== 'static' && fw && fw.eps > 0 && !fw.ambiguous && fw0) {
+                if (zFac && fw && fw.eps > 0 && !fw.ambiguous) {
                     const zc = this._eigenBiasCache.z;
-                    const key = `${mode} ${zDef}`;
-                    const path = zDef !== 'pi' ? (st.vPath !== undefined && st.vPathMesh === mesh ? st.vPath
-                        : (st.vPathMesh = mesh, st.vPath = voltagePath(mesh, fm, st.phiAir, cr))) : null;
-                    const zOf = (m, fq) => modeImpedance(mesh, fm, m, fq, st.phiAir, mesh.epsMap, zDef, path);
-                    zc[key] ??= zOf(fw0, fw0.f);
-                    const z = zOf(fw, f) / zc[key] * Math.sqrt(fw.eps / fw0.eps);
-                    if (z > 0 && Number.isFinite(z)) {
-                        zDisp = z;
-                        if (dc) dispersionInsert(dc.z, f, z);
-                    } else this._warnOnce({ type: 'z0-definition', mode, freq: f, message:
-                        `${mode} mode: the ${{ pv: 'power-voltage', pi: 'power-current', vi: 'voltage-current' }[zDef]} impedance could not be evaluated` +
+                    const path = st.vPath !== undefined && st.vPathMesh === mesh ? st.vPath
+                        : (st.vPathMesh = mesh, st.vPath = voltagePath(mesh, fm, st.phiAir, cr));
+                    const zOf = (m, fq) => modeImpedance(mesh, fm, m, fq, st.phiAir, mesh.epsMap, path);
+                    const z1 = fw0 ? zOf(fw, f) : null;
+                    if (fw0) zc[mode] ??= zOf(fw0, fw0.f);
+                    for (const d of Z0_DEFS) {
+                        const z = fw0 ? z1[d] / zc[mode][d] * Math.sqrt(fw.eps / fw0.eps) : NaN;
+                        if (z > 0 && Number.isFinite(z)) {
+                            zFac[d] = z;
+                            if (dc) dispersionInsert(dc.z[d], f, z);
+                        } else if (dc) dc.zBad[d] = true;
+                    }
+                    if (zDef !== 'static' && !(zFac[zDef] > 0)) this._warnOnce({ type: 'z0-definition', mode, freq: f, message:
+                        `${mode} mode: the ${Z0_DEFINITIONS[zDef]} impedance could not be evaluated` +
                         `${zDef !== 'pi' && !path ? ' (no ground to take the voltage to)' : ''}. Z0 keeps the static inductance.` },
                         w => w.type === 'z0-definition' && w.mode === mode);
                 }
@@ -3987,6 +4002,8 @@ export class TriBackend {
         // G/ωC is not small (thin on-chip lines, very lossy substrates).
         // Impedance definition: Z and Y of the line scaled by zDisp and its inverse. The
         // propagation constant and the attenuation are those of the mode either way.
+        const zApplied = zFac && zFac[zDef] > 0 ? zDef : 'static';
+        if (zApplied !== 'static') zDisp = zFac[zDef];
         if (zDisp !== 1) {
             R_total *= zDisp; L_internal *= zDisp; L_external *= zDisp;
             G /= zDisp; C /= zDisp; Z0 *= zDisp;
@@ -4018,6 +4035,7 @@ export class TriBackend {
             Zc,
             alpha_c, alpha_d, alpha_total: alpha_c + alpha_d,
             L_internal, L_external, lossVia,
+            ...(zFac ? { z0_factors: zFac, z0_definition: zApplied } : {}),
             V: st.fields.V, Ex: st.fields.Ex, Ey: st.fields.Ey,
         };
     }

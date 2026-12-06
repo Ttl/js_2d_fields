@@ -426,6 +426,13 @@ function jobPlotRelease({ job }) {
     return {};
 }
 
+// The impedance definition of the kept solve: its later results (channel sweep rows,
+// interpolated or solved) come in the new one.
+function jobSetZ0Definition({ def }) {
+    if (simSolver) simSolver.z0_definition = def;
+    return {};
+}
+
 // Eye channel
 
 // Log-spaced frequencies, `perDecade` per decade, from a to b inclusive.
@@ -615,6 +622,7 @@ const JOBS = {
     plotFields: jobPlotFields,
     plotCurrents: jobPlotCurrents,
     plotRelease: jobPlotRelease,
+    setZ0Definition: jobSetZ0Definition,
     eyeChannel: jobEyeChannel,
 };
 

@@ -1,5 +1,6 @@
 import { Complex } from './complex.js';
 import { usableSweepPoints } from './sparameters.js';
+import { applyZ0Definition, Z0_DEFINITIONS } from './line_params.js';
 import { exportSnP, downloadFile } from './snp_export.js';
 import { darkAxis, darkBackground, draw, fieldsHaveWantedView, currentViewWanted, drawResultsPlot, drawSParamPlot, drawParameterSweepPlot, setGlobals, getScaleRange, setScaleRange, getActualDataRange,
     freeze, unfreeze, isFrozen, conductorFillShapes, dielectricFillShapes, computeGeometryView, displayTop, plotShiftMM, shiftPlotX,
@@ -354,7 +355,7 @@ const SETTINGS_FIELDS = [
     ['sparam_length', 'sparam-length', 'unit', 's'],
     ['sparam_z_ref', 'sparam-z-ref', 'num', 's'],
     ['use_causal_materials', 'chk_causal_materials', 'chk', 'sph'],
-    ['z0_definition', 'sel_z0_definition', 'text', 'sph'],
+    ['z0_definition', 'sel_z0_definition', 'text', 'sp'],
     ['interp_sweep', 'chk_interp_sweep', 'chk', 's'],
     ['interp_tolerance', 'interp_tolerance', 'float', 's'],
     ['modes_freq', 'modes-freq', 'unit', 's'],
@@ -987,13 +988,39 @@ function heartbeatStop(finalText = null) {
 // Complex survives structured clone only as a bare {re, im}, the prototype is dropped.
 // sparameters.js does genuine complex arithmetic with mode.Zc, so rebuild the instances
 // on arrival here.
+// Results are held in the impedance definition the menu shows, which may have changed
+// since the solve started.
 function reviveResult(result) {
     if (result && Array.isArray(result.modes)) {
         for (const m of result.modes) {
             if (m.Zc && !(m.Zc instanceof Complex)) m.Zc = new Complex(m.Zc.re, m.Zc.im);
         }
+        applyZ0Definition(result, z0DefinitionSetting());
     }
     return result;
+}
+const z0DefinitionSetting = () => document.getElementById('sel_z0_definition')?.value || 'static';
+
+// The impedance definition changed: the full-wave results carry the factors of every
+// definition, so the solved results follow without a solve. The solve the worker keeps
+// (plots at other frequencies, the channel sweep of the Time domain tab) follows too.
+function z0DefinitionChanged() {
+    const def = z0DefinitionSetting();
+    if (lastSolvedParams) lastSolvedParams = { ...lastSolvedParams, z0_definition: def };
+    if (_worker) workerJob('setZ0Definition', { def }).catch(() => {});
+    let ok = true, any = false;
+    for (const rows of [frequencySweepResults, parameterSweepResults]) {
+        for (const r of rows || []) {
+            any ||= r.result.modes.some(m => m.z0_factors);
+            ok = applyZ0Definition(r.result, def) && ok;
+        }
+    }
+    if (!any) return;
+    log(`Z0 definition: ${def === 'static' ? 'static inductance' : Z0_DEFINITIONS[def]}, results updated.`);
+    if (!ok) log(`\u26a0 The ${Z0_DEFINITIONS[def]} impedance could not be evaluated at every point ` +
+        `(a voltage needs a ground to end on). Those points keep the static inductance.`);
+    if (frequencySweepResults) { drawResultsPlot(); drawSParamPlot(); }
+    redrawSweepPlot();
 }
 const reviveSweep = (rows) => { for (const r of rows) reviveResult(r.result); return rows; };
 
@@ -1111,8 +1138,9 @@ async function solvePlotCurrents(job, target, redrawPending = false) {
 // key as the kept solve only needs new plot fields.
 function solveInputKey() {
     try {
+        // Without the impedance definition: solved results follow it without a solve.
         return JSON.stringify({
-            params: getParams(),
+            params: { ...getParams(), z0_definition: undefined },
             frequencies: getFrequencies(),
             interp: !!document.getElementById('chk_interp_sweep')?.checked,
             interpTol: document.getElementById('interp_tolerance')?.value,
@@ -2139,7 +2167,7 @@ async function runSimulation() {
         lastSolvedGeometry = solvedGeometry;
         lastSolvedFrequency = solvedFrequency;
         lastSolvedInterp = !!JSON.parse(solvedKey || '{}').interp;
-        lastSolvedParams = solvedParams;
+        lastSolvedParams = { ...solvedParams, z0_definition: z0DefinitionSetting() };
         updateResultNotices();
         outcome = 'done';
 
@@ -2783,6 +2811,8 @@ function bindEvents() {
             updateModesNotice();
         });
     }
+
+    document.getElementById('sel_z0_definition')?.addEventListener('change', z0DefinitionChanged);
 
     // Custom geometry editor: every edit rebuilds the preview, and the parameter list
     // of the sweep tab follows the parameters defined in the text.

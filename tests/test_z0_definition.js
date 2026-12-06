@@ -5,6 +5,8 @@
 // attenuation must not move, the definitions must meet at low frequency, and the
 // microstrip impedance must rise with frequency for 'pi' and more for 'pv'.
 import { MicrostripSolver } from '../src/microstrip.js';
+import { InterpolatingSweep } from '../src/interpolating_sweep.js';
+import { applyZ0Definition } from '../src/line_params.js';
 import { check, quiet, rel, APP, done } from './helpers.js';
 
 const MS = { trace_width: 0.3e-3, substrate_height: 0.254e-3, trace_thickness: 35e-6, gnd_thickness: 35e-6,
@@ -74,6 +76,64 @@ console.log('-- differential pair');
     check('both modes rise above the static-inductance Z0 at 40 GHz', pi.out[1].every((m, k) => m.Z0 > st.out[1][k].Z0 * 1.005),
         pi.out[1].map((m, k) => `${m.Z0.toFixed(2)} vs ${st.out[1][k].Z0.toFixed(2)}`).join(' / '));
     check('eps_eff unchanged', pi.out[1].every((m, k) => rel(m.eps_eff, st.out[1][k].eps_eff) < 1e-9));
+}
+
+console.log('-- changing the definition of a solved result');
+{
+    // A result solved in one definition and converted must equal the solve in the other.
+    const keys = (m) => [m.Z0, m.C, m.L_internal, m.L_external, m.RLGC.R, m.RLGC.L, m.RLGC.G, m.RLGC.C, m.Zc.re, m.Zc.im, m.eps_eff, m.alpha_total];
+    const diff = (a, b) => Math.max(...keys(a).map((v, i) => rel(v, keys(b)[i])));
+    const fs = [0.05e9, 1e9, 30e9, 60e9];
+    const st = await run({}, 'static', fs);
+    let d = 0, okAll = true;
+    for (const def of ['pi', 'pv', 'vi']) {
+        const ref = await run({}, def, fs);
+        st.out.forEach((modes, i) => {
+            const r = { modes };
+            okAll = applyZ0Definition(r, def) && okAll;
+            d = Math.max(d, diff(modes[0], ref.out[i][0]));
+        });
+    }
+    check('static result converted to pi, pv, vi equals those solves', d < 1e-12 && okAll, `max difference ${d.toExponential(1)}`);
+    const back = await run({}, 'static', fs);
+    st.out.forEach(modes => applyZ0Definition({ modes }, 'static'));
+    d = Math.max(...st.out.map((modes, i) => diff(modes[0], back.out[i][0])));
+    check('and back to static', d < 1e-12, `max difference ${d.toExponential(1)}`);
+
+    // Pair: the matrix and the mixed-mode impedances follow.
+    const pair = async (def) => {
+        const s = new MicrostripSolver({ ...MS, trace_spacing: 0.2e-3, mesh_backend: 'triangular' });
+        s.use_causal_materials = false; s.z0_definition = def;
+        const r = await quiet(() => s.solve_adaptive({ ...APP }));
+        return quiet(() => s.computeAtFrequency(40e9, r));
+    };
+    const a = await pair('static'), b = await pair('pi');
+    applyZ0Definition(a, 'pi');
+    const flat = (r) => [r.Z_diff, r.Z_common, ...['R', 'L', 'G', 'C'].flatMap(k => r.RLGC_matrix[k].flat())];
+    d = Math.max(...flat(a).map((v, i) => rel(v, flat(b)[i])));
+    check('pair: Z_diff, Z_common and the RLGC matrix follow', d < 1e-12 && rel(b.Z_diff, 2 * b.modes.find(m => m.mode === 'odd').Z0) < 1e-12, `max difference ${d.toExponential(1)}`);
+
+    // Interpolating sweep: one set of samples serves every definition.
+    const s = new MicrostripSolver({ ...MS, mesh_backend: 'triangular' });
+    s.use_causal_materials = false; s.z0_definition = 'pi';
+    const r = await quiet(() => s.solve_adaptive({ ...APP }));
+    const sweep = new InterpolatingSweep(s, r, { tolerance: 1e-3 });
+    await quiet(() => sweep.run(1e9, 60e9));
+    const at = [7e9, 33e9, 55e9];
+    const rowsPi = sweep.buildResults(at);
+    s.z0_definition = 'static';
+    const rowsSt = sweep.buildResults(at);
+    d = 0;
+    for (let i = 0; i < at.length; i++) {
+        s.z0_definition = 'pi';
+        const ex = await quiet(() => s.computeAtFrequency(at[i], r));
+        d = Math.max(d, rel(rowsPi[i].result.modes[0].Z0, ex.modes[0].Z0), rel(rowsPi[i].result.modes[0].Zc.re, ex.modes[0].Zc.re));
+        s.z0_definition = 'static';
+        const exS = await quiet(() => s.computeAtFrequency(at[i], r));
+        d = Math.max(d, rel(rowsSt[i].result.modes[0].Z0, exS.modes[0].Z0));
+    }
+    check('interpolating sweep rows in pi and static within 0.3 % of point solves', d < 3e-3, `max difference ${(d * 100).toFixed(3)} %`);
+    check('interpolated rows carry the factors', rowsSt.every(x => x.result.modes[0].z0_factors.pv > 0 && x.result.modes[0].z0_definition === 'static'));
 }
 
 done();

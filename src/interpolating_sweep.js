@@ -1,9 +1,11 @@
 import { Complex } from './complex.js';
 import { buildPhysicalRLGC } from './sparameters.js';
-import { lineAttenuation } from './line_params.js';
+import { lineAttenuation, applyZ0Definition, Z0_DEFINITIONS } from './line_params.js';
 
 // Per-line loss data carried next to R, L, G, C (see addSample).
 const AUX_KEYS = ['aR', 'aL', 'aRm0', 'aRm1', 'aRm2', 'aLm0', 'aLm1', 'aLm2', 'aGm0', 'aGm1', 'aGm2'];
+// Impedance factors of the full-wave definitions, splined next to them.
+const Z_KEYS = Object.keys(Z0_DEFINITIONS).map(d => `z_${d}`);
 
 /**
  * Natural cubic spline interpolation.
@@ -153,6 +155,19 @@ class InterpolatingSweep {
      */
     async _computeExact(freq, tKey = null) {
         const result = await this.solver.computeAtFrequency(freq, this.cachedResults);
+        // The samples are splined in the static impedance definition, where L_external
+        // does not move with frequency, next to the factors of the other definitions.
+        // buildResults applies the solver's definition. The result is handed back in
+        // the definition it came in.
+        const zDefs = result && result.modes ? result.modes.map(m => m.z0_definition) : [];
+        applyZ0Definition(result, 'static');
+        try { return this._addSample(freq, tKey, result); }
+        finally {
+            if (zDefs.some(d => d && d !== 'static')) applyZ0Definition(result, zDefs.find(d => d && d !== 'static'));
+        }
+    }
+
+    _addSample(freq, tKey, result) {
         // L_external = 1/(c^2 C0) is set by the vacuum field alone, so it is the same at
         // every sample. Keep the first sample's per-mode value for buildResults.
         if (!this._lExt && result && result.modes) {
@@ -190,7 +205,8 @@ class InterpolatingSweep {
             ...Object.fromEntries([0, 1, 2].flatMap(k => [
                 [`aRm${k}`, m.RLGC.Rm ? m.RLGC.Rm[k] / m.RLGC.R : NaN],
                 [`aLm${k}`, m.RLGC.Lim ? m.RLGC.Lim[k] / m.RLGC.L : NaN],
-                [`aGm${k}`, (m.RLGC.Gm && m.RLGC.G > 0) ? m.RLGC.Gm[k] / m.RLGC.G : NaN]]))
+                [`aGm${k}`, (m.RLGC.Gm && m.RLGC.G > 0) ? m.RLGC.Gm[k] / m.RLGC.G : NaN]])),
+            ...Object.fromEntries(Object.keys(Z0_DEFINITIONS).map(d => [`z_${d}`, m.z0_factors ? m.z0_factors[d] ?? NaN : NaN]))
         }));
         this.samplePoints.set(t, modeData);
         return result;
@@ -222,7 +238,7 @@ class InterpolatingSweep {
             }
             // Each over the samples that have it: a sample whose per-line evaluation
             // failed is left out rather than read as 0.
-            for (const key of AUX_KEYS) {
+            for (const key of [...AUX_KEYS, ...Z_KEYS]) {
                 const have = entries.map((e, i) => [ts[i], e[1][mi][key]]).filter(p => Number.isFinite(p[1]));
                 if (!have.length || have.every(p => p[1] === 0)) modeSplines[key] = null;
                 else if (have.length === 1) modeSplines[key] = { evaluate: () => have[0][1] };
@@ -296,7 +312,7 @@ class InterpolatingSweep {
             L: ms.L.evaluate(t),
             G: ms.G.evaluate(t),
             C: ms.C.evaluate(t),
-            ...Object.fromEntries(AUX_KEYS.map(k => [k, ms[k] ? ms[k].evaluate(t) : 0]))
+            ...Object.fromEntries([...AUX_KEYS, ...Z_KEYS].map(k => [k, ms[k] ? ms[k].evaluate(t) : 0]))
         }));
     }
 
@@ -528,6 +544,8 @@ class InterpolatingSweep {
             const modeResults = interpolatedModes.map(im => {
                 const { R, L, G, C } = im;
                 const omega = 2 * Math.PI * freq;
+                const zDefs = Object.keys(Z0_DEFINITIONS).filter(d => im[`z_${d}`] > 0);
+                const zf = zDefs.length ? Object.fromEntries(zDefs.map(d => [d, im[`z_${d}`]])) : null;
 
                 // Compute derived quantities from RLGC (same formulas as field_solver.js rlgc())
                 // Note: freq=0 is excluded by the useInterpolation guard (fMin > 0)
@@ -565,7 +583,8 @@ class InterpolatingSweep {
                     Zc,
                     alpha_c, alpha_d, alpha_total,
                     L_internal,
-                    L_external
+                    L_external,
+                    ...(zf ? { z0_factors: zf, z0_definition: 'static' } : {})
                 };
             });
 
@@ -585,6 +604,7 @@ class InterpolatingSweep {
                     if (phys) result.physMatrix = phys;
                 }
             }
+            applyZ0Definition(result, solver.z0_definition || 'static');
 
             results.push({ freq, result });
         }
