@@ -1094,31 +1094,27 @@
 
     <div id="tab-modes" class="tab-content">
         <div class="results-controls">
-            <label style="color:var(--text-muted); font-size:0.9em;">Frequency:
+            <label style="color:var(--text-muted); font-size:0.9em;">Start:
+                <input type="text" class="unit-input" id="modes-sweep-start" value="1 GHz" style="width:90px;"></label>
+            <label style="color:var(--text-muted); font-size:0.9em;">Stop:
+                <input type="text" class="unit-input" id="modes-sweep-stop" value="20 GHz" style="width:90px;"></label>
+            <label style="color:var(--text-muted); font-size:0.9em;" title="1 point, or Start equal to Stop, solves the Start frequency alone">Points:
+                <input type="number" id="modes-sweep-points" value="101" min="1" max="1001" style="width:70px;"> <span class="help-icon" onclick="showHelpModal('modes_sweep', event)">?</span></label>
+            <label style="color:var(--text-muted); font-size:0.9em;" title="Frequency of the sweep the modes are listed and plotted at">Show at:
                 <input type="text" class="unit-input" id="modes-freq" value="10 GHz" style="width:90px;"></label>
+            <label style="color:var(--text-muted); font-size:0.9em;">Plot:
+                <select id="modes-sweep-quantity" style="width:auto;">
+                    <option value="eps">&epsilon;_eff</option>
+                    <option value="alpha_total">Attenuation</option>
+                    <option value="alpha_c">Conductor attenuation</option>
+                    <option value="alpha_d">Dielectric attenuation</option>
+                </select></label>
             <label style="color:var(--text-muted); font-size:0.9em;" title="Propagating modes listed at most, highest effective permittivity first">Max modes:
                 <input type="number" id="modes-nev" value="6" min="1" max="30" style="width:60px;"></label>
             <label style="color:var(--text-muted); font-size:0.9em;">Mesh density (cells/λ):
                 <input type="number" id="modes-mesh-density" value="8" min="3" max="40" style="width:60px;"> <span class="help-icon" onclick="showHelpModal('modes_mesh_density', event)">?</span></label>
             <label style="color:var(--text-muted); font-size:0.9em;">
                 <input type="checkbox" id="modes-shrink-domain" checked> Shrink open domain <span class="help-icon" onclick="showHelpModal('modes_shrink_domain', event)">?</span></label>
-            <label style="color:var(--text-muted); font-size:0.9em;">
-                <input type="checkbox" id="modes-sweep"> Sweep <span class="help-icon" onclick="showHelpModal('modes_sweep', event)">?</span></label>
-            <span id="modes-sweep-params" style="display:none; gap:8px 15px; flex-wrap:wrap; align-items:center;">
-                <label style="color:var(--text-muted); font-size:0.9em;">Start:
-                    <input type="text" class="unit-input" id="modes-sweep-start" value="1 GHz" style="width:90px;"></label>
-                <label style="color:var(--text-muted); font-size:0.9em;">Stop:
-                    <input type="text" class="unit-input" id="modes-sweep-stop" value="20 GHz" style="width:90px;"></label>
-                <label style="color:var(--text-muted); font-size:0.9em;">Points:
-                    <input type="number" id="modes-sweep-points" value="101" min="2" max="1001" style="width:70px;"></label>
-                <label style="color:var(--text-muted); font-size:0.9em;">Plot:
-                    <select id="modes-sweep-quantity" style="width:auto;">
-                        <option value="eps">&epsilon;_eff</option>
-                        <option value="alpha_total">Attenuation</option>
-                        <option value="alpha_c">Conductor attenuation</option>
-                        <option value="alpha_d">Dielectric attenuation</option>
-                    </select></label>
-            </span>
             <button id="btn-solve-modes" style="width:auto; padding:8px 18px;">Solve Modes</button>
             <span id="modes-status" style="color:var(--text-muted); font-size:0.85em;"></span>
             <span class="help-icon" onclick="showHelpModal('modes', event)">?</span>
@@ -1956,7 +1952,7 @@
         },
         modes_sweep: {
             title: 'Mode sweep',
-            body: '<p>Solves the propagating modes at every frequency from Start to Stop and plots their &epsilon;<sub>eff</sub> against frequency, one curve per mode. A curve begins at the cutoff frequency of its mode. Click a point of the plot, or change Frequency, to list the modes at that frequency and plot their fields. <b>Plot</b> switches the curves to the attenuation of the modes in dB/m.</p><p>The sweep runs full eigensolves at a few frequencies only and builds the rest from their mode fields. Every plotted point is checked against the full equations, and a full solve is added wherever the check fails, so the curves agree with solving each frequency separately on the same mesh.</p><p>One mesh is used for the whole sweep: it is sized and refined at the Stop frequency, and a shrunken open domain is sized for the Start frequency. A single-frequency solve refines the mesh for its own frequency and can differ slightly.</p><p>Dashed curves are continuum modes, dotted ones are spurious, classified at the highest frequency of the curve. On a domain with open walls only modes with &epsilon;<sub>eff</sub> above 1 are swept: below it the open domain holds radiation modes that depend on the domain size and not on the line. Modes below cutoff are not followed.</p>'
+            body: '<p>Solves the propagating modes at every frequency from Start to Stop and plots their &epsilon;<sub>eff</sub> against frequency, one curve per mode. A curve begins at the cutoff frequency of its mode. Click a point of the plot, or change <b>Show at</b>, to list the modes at that frequency and plot their fields. With 1 point, or Start equal to Stop, the Start frequency is solved alone and there is no plot. <b>Plot</b> switches the curves to the attenuation of the modes in dB/m.</p><p>The sweep runs full eigensolves at a few frequencies only and builds the rest from their mode fields. Every plotted point is checked against the full equations, and a full solve is added wherever the check fails, so the curves agree with solving each frequency separately on the same mesh.</p><p>One mesh is used for the whole sweep: it is sized and refined at the Stop frequency, and a shrunken open domain is sized for the Start frequency. A single-frequency solve refines the mesh for its own frequency and can differ slightly.</p><p>Dashed curves are continuum modes, dotted ones are spurious, classified at the highest frequency of the curve. On a domain with open walls only modes with &epsilon;<sub>eff</sub> above 1 are swept: below it the open domain holds radiation modes that depend on the domain size and not on the line. Modes below cutoff are not followed.</p>'
         },
         modes_mesh_density: {
             title: 'Mesh Density (cells/λ)',

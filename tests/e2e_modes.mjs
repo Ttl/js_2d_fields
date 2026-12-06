@@ -14,7 +14,9 @@ const tabVisible = await page.$eval('#tab-modes', el => el.classList.contains('a
 console.log('modes tab active:', tabVisible);
 
 await page.evaluate(() => {
-    document.getElementById('modes-freq').value = '20 GHz';
+    // Start equal to Stop: a single-frequency solve.
+    document.getElementById('modes-sweep-start').value = '20 GHz';
+    document.getElementById('modes-sweep-stop').value = '20 GHz';
     document.getElementById('modes-nev').value = '5';
 });
 
@@ -78,7 +80,6 @@ if (nRows >= 3) {
 // without a new solve.
 let sweepOk = false;
 await page.evaluate(() => {
-    document.getElementById('modes-sweep').click();
     document.getElementById('modes-sweep-start').value = '5 GHz';
     document.getElementById('modes-sweep-stop').value = '60 GHz';
     document.getElementById('modes-sweep-points').value = '23';

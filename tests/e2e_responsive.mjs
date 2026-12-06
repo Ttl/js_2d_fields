@@ -90,6 +90,9 @@ await page.click('[data-tab="modes"]');
 await page.evaluate(() => {
     document.getElementById('modes-nev').value = '4';
     document.getElementById('modes-mesh-density').value = '8';
+    // One frequency: a single eigensolve, the longest blocking call.
+    document.getElementById('modes-sweep-start').value = '10 GHz';
+    document.getElementById('modes-sweep-points').value = '1';
 });
 await page.evaluate(() => window.__probeStart());
 await page.click('#btn-solve-modes');
@@ -98,7 +101,7 @@ await page.waitForFunction(() => !document.getElementById('btn-solve-modes').dis
 const modesProbe = await page.evaluate(() => window.__probeStop());
 const modesGap = modesProbe.maxGap;
 const modesStatus = await page.textContent('#modes-status');
-check('modes solve completed', /converged|No modes|failed/i.test(modesStatus), modesStatus);
+check('modes solve completed', /\d+ modes|No propagating|failed/i.test(modesStatus), modesStatus);
 check('modes solve kept the UI responsive', modesProbe.frames > 20 && modesGap < 1000,
     `worst gap ${modesGap.toFixed(0)}ms over ${modesProbe.frames} frames`);
 // Selecting a mode fetches its field grid from the worker asynchronously.

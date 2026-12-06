@@ -640,7 +640,7 @@ await page.selectOption('#custom-template', 'Differential CPW over air');
 await page.waitForTimeout(600);
 await page.click('.tab-button[data-tab="modes"]');
 await page.waitForTimeout(500);
-await page.evaluate(() => { document.getElementById('modes-freq').value = '10 GHz'; document.getElementById('modes-nev').value = '3'; });
+await page.evaluate(() => { document.getElementById('modes-sweep-start').value = '10 GHz'; document.getElementById('modes-sweep-points').value = '1'; document.getElementById('modes-nev').value = '3'; });
 await page.click('#btn-solve-modes');
 await page.waitForFunction(() => document.querySelectorAll('#modes-list tr[data-idx]').length > 0, null, { timeout: 180000 });
 await page.waitForTimeout(1500);

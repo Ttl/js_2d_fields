@@ -56,7 +56,8 @@ let modesSolver = null;          // INDEPENDENT solver for the Modes tab — bui
                                  // sidebar geometry but kept separate from the main `solver`,
                                  // so solving modes never disturbs the main solve's results.
 let lastModesGeometry = null;    // geometry hash at the last modes solve (staleness notice)
-let lastModesFrequency = null;   // modes frequency at the last modes solve (staleness notice)
+let lastModesFrequency = null;   // frequency of the modes listed
+let lastModesRange = null;       // modesRangeKey() of the last modes solve (staleness notice)
 
 // Full parameter config table. Each entry drives input writing + axis labeling.
 // fixedUnit: cosmetic axis label for plain-number inputs (sigma). Absent = derive from geometry input.
@@ -239,7 +240,6 @@ const DEFAULT_SETTINGS = {
     modes_nev: 6,
     modes_mesh_density: 8,    // bulk cells per wavelength (TriBackend wavelengthDensity)
     modes_shrink_domain: true, // mesh only the field region of an auto-sized open domain
-    modes_sweep: 0,
     modes_sweep_start: 1,     // GHz
     modes_sweep_stop: 20,     // GHz
     modes_sweep_points: 101,
@@ -362,7 +362,6 @@ const SETTINGS_FIELDS = [
     ['modes_nev', 'modes-nev', 'int', 's'],
     ['modes_mesh_density', 'modes-mesh-density', 'int', 's'],
     ['modes_shrink_domain', 'modes-shrink-domain', 'bool', 's'],
-    ['modes_sweep', 'modes-sweep', 'chk', 's'],
     ['modes_sweep_start', 'modes-sweep-start', 'unit', 's'],
     ['modes_sweep_stop', 'modes-sweep-stop', 'unit', 's'],
     ['modes_sweep_points', 'modes-sweep-points', 'int', 's'],
@@ -582,7 +581,7 @@ function syncCheckboxSections() {
     });
     // An enclosure is a physical boundary: the Modes tab cannot shrink it.
     document.getElementById('modes-shrink-domain').disabled = document.getElementById('chk_enclosure').checked;
-    document.getElementById('modes-sweep-params').style.display = document.getElementById('modes-sweep').checked ? 'inline-flex' : 'none';
+    syncModesFreqInput();
 }
 
 /**
@@ -1340,20 +1339,18 @@ async function runModesSolve() {
     if (isSimulating || isSweeping || eyeBusy()) { setModesStatus('Cannot solve modes while a simulation is running.'); return; }
     flushCustomGeometryEdits();
 
-    let freq = getInputValue('modes-freq');
     let nev = parseInt(document.getElementById('modes-nev').value);
-    // A sweep solves a frequency list. Frequency then picks the point that is listed.
-    let sweepFreqs = null;
-    if (document.getElementById('modes-sweep').checked) {
-        const f0 = getInputValue('modes-sweep-start'), f1 = getInputValue('modes-sweep-stop');
-        let n = parseInt(document.getElementById('modes-sweep-points').value);
-        if (!isFinite(f0) || !isFinite(f1) || f0 <= 0 || f1 <= f0) { setModesStatus('Enter a valid sweep range.'); return; }
-        if (!isFinite(n)) n = 101;
-        n = Math.min(Math.max(n, 2), 1001);
-        document.getElementById('modes-sweep-points').value = String(n);
-        sweepFreqs = Array.from({ length: n }, (_, i) => f0 + (f1 - f0) * i / (n - 1));
-    }
-    if (!sweepFreqs && (!isFinite(freq) || freq <= 0)) { setModesStatus('Enter a valid frequency.'); return; }
+    // A sweep solves a frequency list, and Show at picks the point that is listed. One
+    // point, or Start equal to Stop, is a solve at the Start frequency alone.
+    const range = modesRange();
+    if (!range) { setModesStatus('Enter a valid frequency range.'); return; }
+    const { f0, f1, n } = range;
+    document.getElementById('modes-sweep-points').value = String(n);
+    const sweepFreqs = range.single ? null : Array.from({ length: n }, (_, i) => f0 + (f1 - f0) * i / (n - 1));
+    let freq = range.single ? f0 : getInputValue('modes-freq');
+    if (range.single) setModesFreq(f0);
+    // Without a frequency to show, the top of the sweep.
+    else if (!isFinite(freq) || freq <= 0) freq = f1;
     if (!isFinite(nev) || nev < 1) { nev = 1; document.getElementById('modes-nev').value = '1'; }
     nev = Math.min(nev, 30);
     let meshDensity = parseInt(document.getElementById('modes-mesh-density').value);
@@ -1370,6 +1367,7 @@ async function runModesSolve() {
     // returns: the UI stays interactive during the eigensolve, so an edit made while it
     // runs must still trip the staleness notice.
     const solvedGeometry = getGeometryHash();
+    const solvedRange = modesRangeKey();
 
     const btn = document.getElementById('btn-solve-modes');
     isSolvingModes = true;
@@ -1435,6 +1433,7 @@ async function runModesSolve() {
         // a later geometry/frequency change.
         lastModesGeometry = solvedGeometry;
         lastModesFrequency = freq;
+        lastModesRange = solvedRange;
         updateModesNotice();
         showModesWarnings(result.warnings || []);
         if (result.error) {
@@ -1468,7 +1467,25 @@ async function runModesSolve() {
     }
 }
 
-// Write f (Hz) to the Frequency input.
+// Frequencies of the Modes tab: Start, Stop and Points, null when they are not valid.
+// `single` when they describe one frequency (1 point, or Start equal to Stop).
+function modesRange() {
+    const f0 = getInputValue('modes-sweep-start'), f1 = getInputValue('modes-sweep-stop');
+    let n = parseInt(document.getElementById('modes-sweep-points').value);
+    if (!isFinite(f0) || !isFinite(f1) || f0 <= 0 || f1 < f0) return null;
+    if (!isFinite(n)) n = 101;
+    n = Math.min(Math.max(n, 1), 1001);
+    return { f0, f1, n, single: n === 1 || f1 === f0 };
+}
+const modesRangeKey = () => { const r = modesRange(); return r ? (r.single ? `${r.f0}` : `${r.f0} ${r.f1} ${r.n}`) : null; };
+
+// Show at picks a point of a sweep: off while the inputs describe a single frequency.
+function syncModesFreqInput() {
+    const r = modesRange();
+    document.getElementById('modes-freq').disabled = !!(r && r.single);
+}
+
+// Write f (Hz) to the Show at input.
 function setModesFreq(f) {
     document.getElementById('modes-freq').value = `${parseFloat((f * 1e-9).toPrecision(6))} GHz`;
 }
@@ -1595,8 +1612,8 @@ function updateModesNotice() {
     if (!notice || !noticeText) return;
     if (!modesResult || !lastModesGeometry) { notice.style.display = 'none'; return; }
     const geometryChanged = getGeometryHash() !== lastModesGeometry;
-    // A frequency inside a sweep is listed without a new solve (inspectModesSweep).
-    const freqChanged = !modesSweep && lastModesFrequency != null && getInputValue('modes-freq') !== lastModesFrequency;
+    // Show at lists another point of the sweep without a solve (inspectModesSweep).
+    const freqChanged = lastModesRange != null && modesRangeKey() !== lastModesRange;
     if (isSolvingModes || !(geometryChanged || freqChanged)) {
         notice.style.display = 'none';
         return;
@@ -2851,12 +2868,15 @@ function bindEvents() {
         }
     });
 
-    // Modes frequency - flag the modes plot as stale when changed after a solve
+    // Modes frequency range - flag the modes as stale when changed after a solve
+    for (const id of ['modes-sweep-start', 'modes-sweep-stop', 'modes-sweep-points']) {
+        for (const ev of ['input', 'change']) {
+            document.getElementById(id)?.addEventListener(ev, () => { syncModesFreqInput(); updateModesNotice(); });
+        }
+    }
     const modesFreqEl = document.getElementById('modes-freq');
     if (modesFreqEl) {
-        modesFreqEl.addEventListener('input', updateModesNotice);
         modesFreqEl.addEventListener('change', () => {
-            updateModesNotice();
             // Within a sweep the frequency picks the listed point.
             if (modesSweep) {
                 const i = nearestSweepIndex(getInputValue('modes-freq'));
@@ -2864,7 +2884,6 @@ function bindEvents() {
             }
         });
     }
-    document.getElementById('modes-sweep')?.addEventListener('change', syncCheckboxSections);
     document.getElementById('modes-sweep-quantity')?.addEventListener('change', renderModesSweepPlot);
 
     // Plot options redraw the solved fields.
