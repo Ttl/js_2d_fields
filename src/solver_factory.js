@@ -9,6 +9,7 @@ import { BroadsideStriplineSolver } from './broadside_stripline.js';
 import { CoaxSolver } from './coax.js';
 import { RectWaveguideSolver } from './rect_waveguide.js';
 import { CustomGeometrySolver } from './custom_geometry.js';
+import { Z0_DEFAULT } from './line_params.js';
 
 // Line types with no quasi-static implementation. Coax: a rectilinear grid staircases a
 // circle. Rectangular waveguide: a hollow guide has no TEM mode at all, so there is
@@ -242,7 +243,7 @@ export function buildSolverFromParams(p, onError = null) {
         // Store causal materials option on solver
         if (solver) {
             solver.use_causal_materials = p.use_causal_materials;
-            solver.z0_definition = p.z0_definition || 'static';
+            solver.z0_definition = p.z0_definition || Z0_DEFAULT;
             // Some media have no quasi-static implementation.
             // Force the full-wave backend. The UI disables the option and the
             // constructors throw, but a stale link can still arrive with 'rectilinear'.

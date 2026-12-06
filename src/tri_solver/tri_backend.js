@@ -61,7 +61,7 @@ import { buildPhysicalRLGC } from '../sparameters.js';
 import { djordjevic_sarkar, causalModelWarning } from '../djordjevic_sarkar.js';
 import { hasConductiveDielectric, conductiveOmega, conductiveDielectricWarning, dcConductance,
     dcConductanceMatrix } from '../conductive_dielectric.js';
-import { dcLineLimit, lineAttenuation, Z0_DEFINITIONS } from '../line_params.js';
+import { dcLineLimit, lineAttenuation, Z0_DEFINITIONS, Z0_DEFAULT } from '../line_params.js';
 
 const c0 = 299792458;
 const eps0 = 8.854187817e-12;
@@ -3231,14 +3231,15 @@ export class TriBackend {
         //                    point, smooth across frequency. ("Full-wave (perturbation)").
         //   'static'       — static-field perturbation only (no SIBC blend).
         const lossMethod = this.opts.lossMethod ?? 'auto';
-        // Impedance definition of the mode above the quasi-static range: 'static' keeps
-        // the vacuum inductance (Z0 falls as 1 / sqrt(eps_eff)), 'pi', 'pv' and 'vi' take the
-        // power-current, power-voltage and voltage-current impedance of the eigenmode. An asymmetric
-        // pair keeps 'static': its [L] and [C] matrices come from the static solve.
+        // Impedance definition of the mode above the quasi-static range: 'pi', 'pv' and
+        // 'vi' take the power-current, power-voltage and voltage-current impedance of the
+        // eigenmode, 'static' keeps the vacuum inductance (Z0 falls as 1 / sqrt(eps_eff)).
+        // An asymmetric pair is 'static': its [L] and [C] matrices come from the static
+        // solve. So is a mode whose impedance could not be evaluated.
         // zFac holds the impedance in each of the three over the static one, so a result
         // can change definition without a solve (applyZ0Definition). They are 1 in the
         // quasi-static range.
-        const zDef = this._modalPhys ? 'static' : (s.z0_definition ?? 'static');
+        const zDef = this._modalPhys ? 'static' : (s.z0_definition ?? Z0_DEFAULT);
         let zFac = this._modalPhys ? null : f >= F_STATIC_MAX ? {} : { pi: 1, pv: 1, vi: 1 };
         // MQS applicability, hoisted ABOVE the eigensolve: the MQS loss path consumes
         // only the scalar eps_d from the full-wave solve (never the eigenvector), which
@@ -3339,7 +3340,7 @@ export class TriBackend {
             if (zFac) for (const d of Z0_DEFS) {
                 if (epsI === null) break;
                 if (dc.zBad[d]) continue;
-                zI[d] = dispersionInterp(dc.z[d], f, 5 * dispTol);
+                zI[d] = dispersionInterp(dc.z[d], f, dispTol);
                 if (zI[d] === null) epsI = null;
             }
             // Raw eigenvalue (exact or interpolated); anchored to the static solve below.

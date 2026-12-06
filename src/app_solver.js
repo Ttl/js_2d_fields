@@ -1,6 +1,6 @@
 import { Complex } from './complex.js';
 import { usableSweepPoints } from './sparameters.js';
-import { applyZ0Definition, Z0_DEFINITIONS } from './line_params.js';
+import { applyZ0Definition, Z0_DEFINITIONS, Z0_DEFAULT } from './line_params.js';
 import { exportSnP, downloadFile } from './snp_export.js';
 import { darkAxis, darkBackground, draw, fieldsHaveWantedView, currentViewWanted, drawResultsPlot, drawSParamPlot, drawParameterSweepPlot, setGlobals, getScaleRange, setScaleRange, getActualDataRange,
     freeze, unfreeze, isFrozen, conductorFillShapes, dielectricFillShapes, computeGeometryView, displayTop, plotShiftMM, shiftPlotX,
@@ -231,7 +231,7 @@ const DEFAULT_SETTINGS = {
     sparam_length: 10, // mm
     sparam_z_ref: 50,
     use_causal_materials: 1,
-    z0_definition: 'static',  // full-wave impedance definition: static | pi | pv | vi
+    z0_definition: 'pi',  // full-wave impedance definition: pi | pv | vi
     interp_sweep: 1,
     interp_tolerance: 0.5,
     // Modes tab (eigenmode viewer)
@@ -646,7 +646,11 @@ function restoreSettings(settings) {
             // Stored as a fraction (settings/link format), displayed in percent.
             // toPrecision strips float noise (0.003 * 100 = 0.30000000000000004).
             else if (kind === 'pct') el.value = parseFloat((100 * value).toPrecision(10));
-            else el.value = value;
+            else {
+                el.value = value;
+                // A select without that option (a link from an older version) takes its default.
+                if (el.tagName === 'SELECT' && el.value !== String(value)) el.selectedIndex = 0;
+            }
         }
         setCustomGeometryText(fullSettings.custom_geom || '');
 
@@ -999,7 +1003,7 @@ function reviveResult(result) {
     }
     return result;
 }
-const z0DefinitionSetting = () => document.getElementById('sel_z0_definition')?.value || 'static';
+const z0DefinitionSetting = () => document.getElementById('sel_z0_definition')?.value || Z0_DEFAULT;
 
 // The impedance definition changed: the full-wave results carry the factors of every
 // definition, so the solved results follow without a solve. The solve the worker keeps
@@ -1016,7 +1020,7 @@ function z0DefinitionChanged() {
         }
     }
     if (!any) return;
-    log(`Z0 definition: ${def === 'static' ? 'static inductance' : Z0_DEFINITIONS[def]}, results updated.`);
+    log(`Z0 definition: ${Z0_DEFINITIONS[def]}, results updated.`);
     if (!ok) log(`\u26a0 The ${Z0_DEFINITIONS[def]} impedance could not be evaluated at every point ` +
         `(a voltage needs a ground to end on). Those points keep the static inductance.`);
     if (frequencySweepResults) { drawResultsPlot(); drawSParamPlot(); }

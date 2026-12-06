@@ -573,6 +573,9 @@ async function solveOn(spec, backend) {
     console.log = () => {};
     try {
         const s = buildSolver(spec, backend);
+        // The quasi-static solver has no dispersion: the full-wave side is compared in
+        // the static impedance definition, not the app's power-current default.
+        s.z0_definition = 'static';
         // Mirror the app's adaptive controls (src/app_solver.js) so the fuzzer measures
         // real app behaviour, not an unrefined coarse grid. Without these the rectilinear
         // backend inherited nx=300 (a >90k-node initial grid that exceeds the 20k budget →

@@ -30,7 +30,7 @@ const SOLVE_OPTS = { max_iters: 8, max_nodes: 20000, min_converged_passes: 2, pa
 // Inhomogeneous broadside (εr_bottom=5, εr_middle=3) so the two modes are non-degenerate and
 // the modal path is meaningful; εr_top sets the dielectric asymmetry (εr_top=5 ⇒ symmetric).
 function makeSolver(erTop, backend = MESH_BACKEND, extra = {}) {
-    return new BroadsideStriplineSolver({
+    const s = new BroadsideStriplineSolver({
         trace_width: 0.2e-3, trace_thickness: 35e-6, x_offset: 0, sigma_cond: 5.8e7,
         h_bottom: 0.2e-3, er_bottom: 5, tand_bottom: 0.005,
         h_middle: 0.3e-3, er_middle: 3, tand_middle: 0.005,
@@ -38,6 +38,10 @@ function makeSolver(erTop, backend = MESH_BACKEND, extra = {}) {
         enclosure_width: 3e-3, freq: 5e9, nx: 30, ny: 30,
         boundaries: ['gnd', 'gnd', 'gnd', 'gnd'], mesh_backend: backend, ...extra,
     });
+    // The modal path keeps the static inductance. The odd/even path it is compared with
+    // must use the same impedance definition.
+    s.z0_definition = 'static';
+    return s;
 }
 
 // Solve and return the two modes' eps_eff / Z0. `force` ('on'|'off'|undefined) toggles the

@@ -1,6 +1,6 @@
 import { Complex } from './complex.js';
 import { buildPhysicalRLGC } from './sparameters.js';
-import { lineAttenuation, applyZ0Definition, Z0_DEFINITIONS } from './line_params.js';
+import { lineAttenuation, applyZ0Definition, Z0_DEFINITIONS, Z0_DEFAULT } from './line_params.js';
 
 // Per-line loss data carried next to R, L, G, C (see addSample).
 const AUX_KEYS = ['aR', 'aL', 'aRm0', 'aRm1', 'aRm2', 'aLm0', 'aLm1', 'aLm2', 'aGm0', 'aGm1', 'aGm2'];
@@ -604,7 +604,7 @@ class InterpolatingSweep {
                     if (phys) result.physMatrix = phys;
                 }
             }
-            applyZ0Definition(result, solver.z0_definition || 'static');
+            applyZ0Definition(result, solver.z0_definition || Z0_DEFAULT);
 
             results.push({ freq, result });
         }

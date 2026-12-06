@@ -24,6 +24,7 @@
 // Run: node tests/test_fullwave_edge_cases.js
 import { MicrostripSolver } from '../src/microstrip.js';
 import { CoaxSolver } from '../src/coax.js';
+import { applyZ0Definition } from '../src/line_params.js';
 import { check, quiet, rel, APP, done } from './helpers.js';
 
 const MU0 = 4 * Math.PI * 1e-7;
@@ -120,6 +121,9 @@ for (const backend of ['rectilinear', 'triangular']) {
     const topOnly = await solved(ms({ ...geo, plating: pl(true, false) }, 'triangular', pert));
     const botOnly = await solved(ms({ ...geo, plating: pl(false, true) }, 'triangular', pert));
     const bare = await solved(ms({ ...geo }, 'triangular', pert));
+    // The AC part below is a small difference of R and R_dc: taken without the impedance
+    // factor of the mode, which scales R at 5 GHz and not at DC.
+    for (const c of [topOnly, botOnly, bare]) applyZ0Definition(c.r, 'static');
     const Rt = topOnly.r.modes[0].RLGC.R, Rb = botOnly.r.modes[0].RLGC.R, R0 = bare.r.modes[0].RLGC.R;
     // R = sqrt(R_dc^2 + R_ac^2) there, and on a 20 nm film the DC part dominates: the
     // faces show in the AC part.

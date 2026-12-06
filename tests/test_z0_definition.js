@@ -1,6 +1,7 @@
-// Full-wave Z0 definition (solver.z0_definition): 'static' keeps the vacuum inductance,
-// 'pi', 'pv' and 'vi' take the power-current, power-voltage and voltage-current
-// impedance of the eigenmode.
+// Full-wave Z0 definition (solver.z0_definition): 'pi' (the default), 'pv' and 'vi' take
+// the power-current, power-voltage and voltage-current impedance of the eigenmode.
+// 'static' keeps the vacuum inductance: what a mode without those impedances falls back
+// to, not offered in the app.
 // External references: a TEM line, where every definition is the static impedance, and
 // the two-layer parallel-plate line, whose fundamental mode has a closed form.
 // The definition renormalizes the line: the propagation constant, eps_eff and the
@@ -19,7 +20,7 @@ const MS = { trace_width: 0.3e-3, substrate_height: 0.254e-3, trace_thickness: 3
 const FREQS = [0.1e9, 1e9, 10e9, 30e9, 60e9];
 async function run(opts, def, freqs = FREQS, adapt = {}) {
     const s = new MicrostripSolver({ ...MS, ...opts, mesh_backend: 'triangular' });
-    s.use_causal_materials = false; s.z0_definition = def;
+    s.use_causal_materials = false; if (def) s.z0_definition = def;
     const r = await quiet(() => s.solve_adaptive({ ...APP, ...adapt }));
     const out = [];
     for (const f of freqs) out.push((await quiet(() => s.computeAtFrequency(f, r))).modes);
@@ -58,6 +59,8 @@ console.log('-- microstrip');
     check('power-current Z0 at 60 GHz is mesh independent (0.5 %)', rel(fine.out[0][0].Z0, z(pi, 4)) < 5e-3, `${fine.out[0][0].Z0.toFixed(3)} vs ${z(pi, 4).toFixed(3)} ohm`);
     check('power-voltage Z0 at 60 GHz is mesh independent (0.5 %)', rel(fineV.out[0][0].Z0, z(pv, 4)) < 5e-3, `${fineV.out[0][0].Z0.toFixed(3)} vs ${z(pv, 4).toFixed(3)} ohm`);
     check('no warning', ![pi, pv].some(r => (r.s.modeWarnings || []).some(w => w.type === 'z0-definition')));
+    const dflt = await run({}, undefined, [60e9]);
+    check('power-current is the default', dflt.out[0][0].z0_definition === 'pi' && rel(dflt.out[0][0].Z0, z(pi, 4)) < 1e-12);
 }
 
 console.log('-- sweep: interpolated anchors against exact points');

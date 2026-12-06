@@ -42,8 +42,10 @@ export function lineAttenuation(R, L, G, C, omega, L_ext = L) {
     return { alpha_c: alpha - alpha_d, alpha_d };
 }
 
-// Impedance definitions of a full-wave mode other than 'static', the vacuum inductance.
+// Impedance definitions of a full-wave mode. A mode they cannot be evaluated for is
+// 'static': the vacuum inductance, Z0 falling as 1 / sqrt(eps_eff).
 export const Z0_DEFINITIONS = { pi: 'power-current', pv: 'power-voltage', vi: 'voltage-current' };
+export const Z0_DEFAULT = 'pi';
 
 // Bring a solve result to the impedance definition `def` ('static' or a key of
 // Z0_DEFINITIONS), in place. A full-wave mode carries z0_factors, its impedance in each

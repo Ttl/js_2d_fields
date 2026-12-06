@@ -48,6 +48,8 @@ async function solve(text, f, extra = {}, opts = APP) {
     const s = new CustomGeometrySolver({ text, nx: 30, ny: 30, freq: f, ...extra });
     // Nominal materials: the closed forms below have no causal dispersion.
     s.use_causal_materials = false;
+    // And they are quasi-static: C and G without the impedance factor of the mode.
+    s.z0_definition = 'static';
     const r = await quiet(() => s.solve_adaptive(opts));
     return { s, r };
 }

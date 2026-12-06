@@ -30,6 +30,7 @@ import { check, quiet, done } from './helpers.js';
 process.env.TRI_STATS = '1';   // before the solver modules load
 const { MicrostripSolver } = await import('../src/microstrip.js');
 const { InterpolatingSweep } = await import('../src/interpolating_sweep.js');
+const { applyZ0Definition } = await import('../src/line_params.js');
 
 const F0 = 1e7, F1 = 2e10, N_LIST = 25;
 const LIST = Array.from({ length: N_LIST }, (_, i) => F0 * Math.pow(F1 / F0, i / (N_LIST - 1)));
@@ -113,7 +114,12 @@ for (const c of CASES) {
     const freqs = ts.map(t => Math.pow(10, t));
     const typS = ts.map(t => Object.fromEntries(sweep.samplePoints.get(t).map(m => [m.mode, m])));
     const refS = [];
-    for (const f of freqs) refS.push(pick(await quiet(() => ref2.computeAtFrequency(f, refInit))));
+    // The sweep keeps its samples in the static impedance definition.
+    for (const f of freqs) {
+        const r = await quiet(() => ref2.computeAtFrequency(f, refInit));
+        applyZ0Definition(r, 'static');
+        refS.push(pick(r));
+    }
     const nExact = ts.filter(t => Math.pow(10, t) >= 1e8).length;   // eigensolves only above F_STATIC_MAX
     const mqs = s1.mqs - s0.mqs, eig = s1.eig - s0.eig;
     console.log(`  bisection order: ${ts.length} samples, ${mqs} MQS solves, ${eig} eigensolves`);
