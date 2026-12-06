@@ -1,10 +1,15 @@
 // Full-wave Z0 definition (solver.z0_definition): 'static' keeps the vacuum inductance,
 // 'pi', 'pv' and 'vi' take the power-current, power-voltage and voltage-current
 // impedance of the eigenmode.
+// External references: a TEM line, where every definition is the static impedance, and
+// the two-layer parallel-plate line, whose fundamental mode has a closed form.
 // The definition renormalizes the line: the propagation constant, eps_eff and the
 // attenuation must not move, the definitions must meet at low frequency, and the
 // microstrip impedance must rise with frequency for 'pi' and more for 'pv'.
 import { MicrostripSolver } from '../src/microstrip.js';
+import { CoaxSolver } from '../src/coax.js';
+import { CustomGeometrySolver } from '../src/custom_geometry.js';
+import { buildSolverFromParams } from '../src/solver_factory.js';
 import { InterpolatingSweep } from '../src/interpolating_sweep.js';
 import { applyZ0Definition } from '../src/line_params.js';
 import { check, quiet, rel, APP, done } from './helpers.js';
@@ -134,6 +139,86 @@ console.log('-- changing the definition of a solved result');
     }
     check('interpolating sweep rows in pi and static within 0.3 % of point solves', d < 3e-3, `max difference ${(d * 100).toFixed(3)} %`);
     check('interpolated rows carry the factors', rowsSt.every(x => x.result.modes[0].z0_factors.pv > 0 && x.result.modes[0].z0_definition === 'static'));
+}
+
+console.log('-- homogeneous lines: the mode is TEM, every definition is the static Z0');
+{
+    const fs = [1e9, 20e9, 60e9];
+    const spread = async (s) => {
+        s.use_causal_materials = false;
+        const r = await quiet(() => s.solve_adaptive({ ...APP }));
+        let d = 0, n = 0, z = 0;
+        for (const f of fs) {
+            const m = (await quiet(() => s.computeAtFrequency(f, r))).modes[0];
+            z = m.Z0;
+            for (const k of ['pi', 'pv', 'vi']) { if (m.z0_factors[k] > 0) n++; d = Math.max(d, Math.abs(m.z0_factors[k] - 1)); }
+        }
+        return { d, n, z };
+    };
+    const sl = await spread(buildSolverFromParams({ tl_type: 'stripline', mesh_backend: 'fullwave_mqs', w: 0.2e-3, h: 0.2e-3, t: 35e-6,
+        er: 3.6, tand: 0, er_top: 3.6, tand_top: 0, stripline_top_h: 0.3e-3, sigma: 5.8e7, freq: 60e9, nx: 30, ny: 30, rq: 0,
+        use_top_diel: 0, use_sm: 0, use_gnd_cut: 0, use_enclosure: 0, use_plating: 0 }, () => {}));
+    check('stripline: pi, pv, vi within 0.1 % of static up to 60 GHz', sl.n === 9 && sl.d < 1e-3, `Z0 ${sl.z.toFixed(2)} ohm, max deviation ${(sl.d * 100).toFixed(4)} %`);
+    const cx = await spread(new CoaxSolver({ inner_diameter: 0.5e-3, dielectric_diameter: 1.7e-3, epsilon_r: 2.1, tan_delta: 0, sigma_cond: 5.8e7,
+        freq: 60e9, mesh_backend: 'triangular' }));
+    check('coax: pi, pv, vi within 0.1 % of static up to 60 GHz', cx.n === 9 && cx.d < 1e-3, `Z0 ${cx.z.toFixed(2)} ohm, max deviation ${(cx.d * 100).toFixed(4)} %`);
+}
+
+console.log('-- two-layer parallel-plate line, magnetic side walls: closed form');
+{
+    // Plates W wide and H apart, permittivity e1 from the ground up to h1 and e2 above,
+    // signal plate on top. The fundamental mode does not vary across the width:
+    // Ez = sin(k1 y) / k1 below the interface and B sin(k2 (H - y)) / k2 above,
+    // k^2 = (eps - eps_eff) k0^2 of either sign, with (k1 / e1) tan(k1 h1) + (k2 / e2) tan(k2 h2) = 0.
+    // Hx = g(y) = (eps / k^2) dEz/dy, Ey = -beta g / (omega eps0 eps). With V the integral of Ey,
+    // I = W g(H) on the signal plate and P = W / 2 int Ey Hx:
+    //   Zpi = eta0 sqrt(eps_eff) int g^2 / eps / (W g(H)^2)
+    //   Zpv = eta0 sqrt(eps_eff) (int g / eps)^2 / (W int g^2 / eps)
+    const W = 1e-3, h1 = 0.3e-3, h2 = 0.2e-3, e1 = 9.8, e2 = 1, H = h1 + h2, ETA0 = 376.730313668, c0 = 299792458;
+    const analytic = (f) => {
+        const k0 = 2 * Math.PI * f / c0;
+        const kt = (q, h) => q >= 0 ? Math.sqrt(q) * Math.tan(Math.sqrt(q) * h) : -Math.sqrt(-q) * Math.tanh(Math.sqrt(-q) * h);
+        const F = (ee) => kt((e1 - ee) * k0 * k0, h1) / e1 + kt((e2 - ee) * k0 * k0, h2) / e2;
+        // The root between the static value and the larger permittivity.
+        let lo = H / (h1 / e1 + h2 / e2) * (1 - 1e-9), hi = Math.max(e1, e2) * (1 - 1e-12);
+        const sLo = Math.sign(F(lo));
+        for (let i = 0; i < 200; i++) { const m = (lo + hi) / 2; if (Math.sign(F(m)) === sLo) lo = m; else hi = m; }
+        const ee = (lo + hi) / 2, q1 = (e1 - ee) * k0 * k0, q2 = (e2 - ee) * k0 * k0;
+        const cs = (q, u) => q >= 0 ? Math.cos(Math.sqrt(q) * u) : Math.cosh(Math.sqrt(-q) * u);
+        const sk = (q, u) => q >= 0 ? Math.sin(Math.sqrt(q) * u) / Math.sqrt(q) : Math.sinh(Math.sqrt(-q) * u) / Math.sqrt(-q);
+        const B = sk(q1, h1) / sk(q2, h2);
+        const g = (y) => y <= h1 ? e1 / q1 * cs(q1, y) : -e2 / q2 * B * cs(q2, H - y);
+        const simpson = (fn, a, b, n = 2000) => { let t = fn(a) + fn(b); for (let i = 1; i < n; i++) t += fn(a + (b - a) * i / n) * (i % 2 ? 4 : 2); return t * (b - a) / (3 * n); };
+        const int = (fn) => simpson(y => fn(y) / e1, 0, h1) + simpson(y => fn(y) / e2, h1, H);
+        const gg = int(y => g(y) ** 2), gv = int(g), k = ETA0 * Math.sqrt(ee) / W;
+        return { ee, pi: k * gg / g(H) ** 2, pv: k * gv * gv / gg, piReturn: k * gg / g(0) ** 2 };
+    };
+    const mm = (v) => v * 1e3;
+    const text = `units mm
+bounds open open open gnd
+domain ${mm(-W / 2)} ${mm(W / 2)} 0 ${mm(H) + 0.02}
+diel x=-inf y=0 w=inf h=${mm(h1)} er=${e1} tand=0
+diel x=-inf y=${mm(h1)} w=inf h=${mm(h2)} er=${e2} tand=0
+sig+ x=${mm(-W / 2)} y=${mm(H)} w=${mm(W)} h=0.02`;
+    const s = new CustomGeometrySolver({ text, freq: 60e9, mesh_backend: 'triangular', sigma_cond: 5.8e7 });
+    s.use_causal_materials = false;
+    const r = await quiet(() => s.solve_adaptive({ ...APP }));
+    const fs = [0.2e9, 10e9, 30e9, 60e9];
+    let de = 0, dpi = 0, dpv = 0, last = null, lastA = null;
+    for (const f of fs) {
+        const m = (await quiet(() => s.computeAtFrequency(f, r))).modes[0], a = analytic(f);
+        applyZ0Definition({ modes: [m] }, 'static');
+        de = Math.max(de, rel(m.eps_eff_mode, a.ee));
+        dpi = Math.max(dpi, rel(m.Z0 * m.z0_factors.pi, a.pi)); dpv = Math.max(dpv, rel(m.Z0 * m.z0_factors.pv, a.pv));
+        last = m; lastA = a;
+    }
+    check('eps_eff within 0.05 % of the closed form up to 60 GHz', de < 5e-4, `max ${(de * 100).toFixed(4)} %, 60 GHz ${last.eps_eff_mode.toFixed(4)}`);
+    check('power-current Z0 within 0.1 %', dpi < 1e-3, `max ${(dpi * 100).toFixed(4)} %, 60 GHz ${(last.Z0 * last.z0_factors.pi).toFixed(2)} vs ${lastA.pi.toFixed(2)} ohm`);
+    check('power-voltage Z0 within 0.1 %', dpv < 1e-3, `max ${(dpv * 100).toFixed(4)} %, 60 GHz ${(last.Z0 * last.z0_factors.pv).toFixed(2)} vs ${lastA.pv.toFixed(2)} ohm`);
+    // The current is that of the signal plate: with the return current of the ground
+    // plate the impedance at 60 GHz would be several times lower.
+    check('the current is the signal plate current, not the return', lastA.piReturn < 0.5 * lastA.pi, `return-current Zpi ${lastA.piReturn.toFixed(2)} ohm`);
+    check('no warning', !(s.modeWarnings || []).some(w => ['z0-definition', 'eigensolve', 'eigen-ambiguous'].includes(w.type)));
 }
 
 done();
