@@ -788,7 +788,28 @@ function fullwaveMode(ctx, mesh, fm, abc, condRect, epsMap, f, phiEps, eps_stati
         vIm: gaugeExpand(gauge, res.evecsIm.subarray(bestIdx * N, (bestIdx + 1) * N)),
         g2Re: res.evalsRe[bestIdx], g2Im: res.evalsIm[bestIdx],
         ambiguous, bestOvl, altOvl, bestEps, altEps,
+        lossFill: classLossFill(dec, k2, classEps, res, bestIdx, N),
     };
+}
+
+// Loss filling factors of eigenpair i of res: per material class, the imaginary part of
+// eps_eff per unit imaginary part of the class permittivity (the eigenvalue sensitivity,
+// in the layout of the decomposition), with a triangle of each class.
+function classLossFill(dec, k2, classEps, res, i, N) {
+    const d = eigenEpsSensitivity(dec, k2, classEps, res.evalsRe[i], res.evalsIm[i],
+        res.evecsRe.subarray(i * N, (i + 1) * N), res.evecsIm.subarray(i * N, (i + 1) * N));
+    return { q: d.map(v => -v.re / k2), tri: classTriangles(dec) };
+}
+
+// Imaginary part of eps_eff of a mode with the loss filling factors `fill` on lossMap,
+// conduction (at omega) included.
+function lossEps(fill, lossMap, omega) {
+    let e = 0;
+    for (let c = 0; c < fill.q.length; c++) {
+        const l = lossMap[fill.tri[c]];
+        e += fill.q[c] * (l.re + (l.sigma || 0) / (omega * eps0));
+    }
+    return e;
 }
 
 // Rectangular waveguide
@@ -2902,7 +2923,7 @@ export class TriBackend {
     // fwAtAnchor hands over a solve already done at F_STATIC_MAX.
     _eigenBias(mode, st, phiEps, eps_eff_static, fwAtAnchor = null) {
         if (!this._eigenBiasCache || this._eigenBiasCache.mesh !== this.mesh)
-            this._eigenBiasCache = { mesh: this.mesh, byMode: {} };
+            this._eigenBiasCache = { mesh: this.mesh, byMode: {}, fill: {} };
         const cache = this._eigenBiasCache.byMode;
         if (cache[mode] !== undefined) return cache[mode];
         // Safety net: walk up to 1 GHz if the anchor solve returns no quasi-TEM candidate.
@@ -2919,7 +2940,7 @@ export class TriBackend {
                 reasons.push(`${label}: ε_eff=${fw.eps.toFixed(3)} is ${((b - 1) * 100).toFixed(1)}% off the static ε_eff=${eps_eff_static.toFixed(3)}, not a discretization bias`);
                 return false;
             }
-            bias = b; return true;
+            bias = b; this._eigenBiasCache.fill[mode] = fw.lossFill; return true;
         };
         if (fwAtAnchor) ok = accept(fwAtAnchor, null, F_STATIC_MAX);
         for (const fa of (fwAtAnchor ? ANCHORS.slice(1) : ANCHORS)) {
@@ -2930,7 +2951,10 @@ export class TriBackend {
             // keeps it. Not a rejected or ambiguous pick (it may be another mode, and a
             // sweep point at fa would reuse it without warning), and not with causal
             // materials, the material map is the one of the current frequency, not fa's.
-            if (ok && st.disp && !fw.ambiguous && !this.solver.use_causal_materials) dispersionInsert(st.disp, fa, fw.eps);
+            if (ok && st.disp && !fw.ambiguous && !this.solver.use_causal_materials) {
+                dispersionInsert(st.disp, fa, fw.eps);
+                if (st.disp.g) dispersionInsert(st.disp.g, fa, 1);
+            }
         }
         if (!ok) {
             const msg = `${mode} mode: no usable full-wave anchor eigensolve (${reasons.join('; ')}) — reported `
@@ -3155,7 +3179,7 @@ export class TriBackend {
                 'transition and at conductor corners.' },
                 w => ['pert-shape', 'mqs-no-interior', 'mqs-perturbation'].includes(w.type));
         }
-        let eps_d = eps_eff_static, fw = null, eigen_bias = 1;
+        let eps_d = eps_eff_static, fw = null, eigen_bias = 1, gDisp = 1;
         if (f >= F_STATIC_MAX) {
             // The eigensolve is seeded with the static field, not the eigenvector of the
             // previous frequency, so the pick does not depend on the order of the sweep
@@ -3173,12 +3197,17 @@ export class TriBackend {
             // the neighbouring anchors pass dispTol (dispersionInterp). The perturbation
             // path needs the eigenvector and always solves.
             const dispTol = this.opts.dispTol ?? 1e-3;
-            const dc = useMQS ? (st.disp || (st.disp = { xs: [], ys: [] })) : null;
-            const epsI = dc && !(slot && !('fw' in slot)) ? dispersionInterp(dc, f, dispTol) : null;
+            const dc = useMQS ? (st.disp || (st.disp = { xs: [], ys: [], g: { xs: [], ys: [] } })) : null;
+            // dc.g: the dispersion of the dielectric loss at the same anchors (gDisp below).
+            const lossy = W_loss > 0 || hasConductiveDielectric(s.dielectrics);
+            let epsI = dc && !(slot && !('fw' in slot)) ? dispersionInterp(dc, f, dispTol) : null;
+            const gI = epsI !== null && lossy ? dispersionInterp(dc.g, f, 5 * dispTol) : null;
+            if (lossy && gI === null) epsI = null;
             // Raw eigenvalue (exact or interpolated); anchored to the static solve below.
             let haveEigen = false;
             if (epsI !== null) {
                 eps_d = epsI; haveEigen = true;
+                if (gI !== null) gDisp = gI;
             } else {
             let fwErr = null;
             ({ fw, fwErr } = this._eigenPick(st, f, phiEps, eps_eff_static, dc ? dispersionNearest(dc, f) : null));
@@ -3230,6 +3259,17 @@ export class TriBackend {
                 eigen_bias = this._eigenBias(mode, st, phiEps, eps_eff_static,
                     (f === F_STATIC_MAX && fw && fw.eps > 0) ? fw : null);
                 eps_d /= eigen_bias;
+                // Dielectric loss of the mode against that of the anchor mode, both on
+                // the loss map of this frequency: the field moving into the denser
+                // dielectrics with frequency raises G above the static value.
+                const fill0 = this._eigenBiasCache.fill[mode];
+                if (lossy && fw && fw.eps > 0 && !fw.ambiguous && fill0 && fill0.q.length === fw.lossFill.q.length) {
+                    const g = lossEps(fw.lossFill, mesh.lossMap, omega) / lossEps(fill0, mesh.lossMap, omega);
+                    if (g > 0 && Number.isFinite(g)) {
+                        gDisp = g;
+                        if (dc) dispersionInsert(dc.g, f, g);
+                    }
+                }
                 // Grounds that float on an inhomogeneous fill (a stripline whose cover
                 // differs from the substrate, open sides) let the mode drive the
                 // parallel-plate wave between them. Its lateral tail sets eps_eff at
@@ -3263,8 +3303,8 @@ export class TriBackend {
         // Dielectric dispersion is a capacitance effect: C = eps_d·C0 (geometric
         // L_external = 1/(c²C0)). Reduces to the static result when eps_d = eps_static.
         // dielectric loss: G from the lossy-permittivity energy integral
-        let G = omega * kC * eps0 * W_loss;
-        // Conductive dielectrics: C and G from the complex static solve. Its C scales the
+        let G = omega * kC * eps0 * W_loss * gDisp;
+        // Conductive dielectrics: C and G from the complex static solve. They scale the
         // dispersion the eigensolve found for the real permittivity. An asymmetric pair
         // takes the modal vector of the conductive [C] at f and the vacuum C0 of that vector.
         let C0f = C0;
@@ -3274,7 +3314,7 @@ export class TriBackend {
             const cm = this._conductiveModal(f);
             if (cm && v) C0f = 0.5 * (v[0] * v[0] * cm.C0[0][0] + 2 * v[0] * v[1] * cm.C0[0][1] + v[1] * v[1] * cm.C0[1][1]);
             eps_d *= cd.C / (eps_eff_static * C0f);
-            G = cd.G;
+            G = cd.G * gDisp;
         }
         const C = eps_d * C0f;
         const L_external = 1 / (c0 * c0 * C0f);

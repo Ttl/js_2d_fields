@@ -100,11 +100,10 @@ console.log('-- microstrip quasi-TEM mode against the RLGC solve');
     const p = { trace_width: 0.3e-3, substrate_height: 0.254e-3, trace_thickness: 35e-6, gnd_thickness: 35e-6,
         epsilon_r: 4, tan_delta: 0.01, sigma_cond: 5.8e7, freq: 20e9, rq: 0, boundaries: ['open', 'open', 'open', 'gnd'] };
     const mk = () => { const s = new MicrostripSolver({ ...p, mesh_backend: 'triangular' }); s.use_causal_materials = false; return s; };
-    // Low in the band: the RLGC solve takes its dielectric loss from the static field,
-    // the mode's rises above that with the dispersion (4 % at 20 GHz here).
     const f = 5e9;
     const s = mk();
-    const line = (await quiet(async () => s.computeAtFrequency(f, await s.solve_adaptive({ ...APP })))).modes[0];
+    const res = await quiet(() => s.solve_adaptive({ ...APP }));
+    const line = (await quiet(() => s.computeAtFrequency(f, res))).modes[0];
     const r = await quiet(() => mk().solveModes(f, 4));
     const m = r.modes.find(m => m.overlap > 0.5);
     check('quasi-TEM mode listed', !!m);
@@ -112,6 +111,14 @@ console.log('-- microstrip quasi-TEM mode against the RLGC solve');
         check('dielectric attenuation within 1.5 % of the line', relErr(m.alpha_d, line.alpha_d) < 0.015, `${m.alpha_d.toFixed(3)} vs ${line.alpha_d.toFixed(3)} dB/m`);
         check('conductor attenuation within 10 % of the line', relErr(m.alpha_c, line.alpha_c) < 0.1, `${m.alpha_c.toFixed(3)} vs ${line.alpha_c.toFixed(3)} dB/m`);
         check('thick conductors are not flagged', !r.warnings.some(w => w.type === 'modes-loss-thin'));
+    }
+    // The dielectric loss of the RLGC solve follows the dispersion of the mode: the
+    // static G is 4 % low at 20 GHz and 16 % low at 60 GHz on this line.
+    for (const fh of [20e9, 60e9]) {
+        const lh = (await quiet(() => s.computeAtFrequency(fh, res))).modes[0];
+        const mh = (await quiet(() => mk().solveModes(fh, 4))).modes.find(m => m.overlap > 0.5);
+        check(`dielectric attenuation of the line within 1 % of the mode at ${fh / 1e9} GHz`, !!mh && relErr(lh.alpha_d, mh.alpha_d) < 0.01,
+            mh ? `${lh.alpha_d.toFixed(3)} vs ${mh.alpha_d.toFixed(3)} dB/m` : 'mode not listed');
     }
     const thin = new MicrostripSolver({ ...p, trace_thickness: 1e-6, mesh_backend: 'triangular' });
     const rt = await quiet(() => thin.solveModes(1e9, 2));
