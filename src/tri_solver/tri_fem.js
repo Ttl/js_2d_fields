@@ -1243,6 +1243,34 @@ export function eigenEpsSensitivity(dec, k2, classEps, g2Re, g2Im, vRe, vIm) {
     return num.map(([nr, ni]) => d2 > 0 ? { re: (nr * dRe + ni * dIm) / d2, im: (ni * dRe - nr * dIm) / d2 } : { re: 0, im: 0 });
 }
 
+// Share of each class's loss in Im(gamma^2) of the eigenpair (g2, v): Im(gamma^2) is
+// the sum over the classes of share_c * Im(eps_c), plus what the radiating walls take.
+// From the imaginary part of v^H (A - g2 B) v = 0 (conjugated products), which is the
+// power balance of the mode: it holds at any loss, where the first-order derivative
+// of eigenEpsSensitivity does not.
+export function eigenLossShare(dec, k2, classEps, g2Re, vRe, vIm) {
+    const N = dec.N, nc = dec.classes.length;
+    // v^H M v for a real symmetric template.
+    const quad = (M, vals) => {
+        const { rowPtr, colIdx } = M;
+        let q = 0;
+        for (let i = 0; i < N; i++) {
+            let sr = 0, si = 0;
+            for (let p = rowPtr[i]; p < rowPtr[i + 1]; p++) { const c = colIdx[p], a = vals[p]; sr += a * vRe[c]; si += a * vIm[c]; }
+            q += vRe[i] * sr + vIm[i] * si;
+        }
+        return q;
+    };
+    let den = quad(dec.B, dec.B.v0Re);
+    const num = [];
+    for (let c = 0; c < nc; c++) {
+        const a = quad(dec.A, dec.A.v1[c]), b = quad(dec.B, dec.B.v1[c]);
+        den += k2 * classEps[c].re * b;
+        num.push(k2 * (a - g2Re * b));
+    }
+    return num.map(n => den !== 0 ? n / den : 0);
+}
+
 // Concrete A(k), B(k) CSR pair at a single k² — a thin wrapper over the decomposed
 // assembly (verified equivalent to machine precision), for one-shot callers (the
 // mode viewer, tests) that don't reuse the templates across frequencies.

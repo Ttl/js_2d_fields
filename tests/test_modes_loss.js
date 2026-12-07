@@ -8,6 +8,7 @@
 import { RectWaveguideSolver } from '../src/rect_waveguide.js';
 import { MicrostripSolver } from '../src/microstrip.js';
 import { check, quiet, relErr, APP, done } from './helpers.js';
+import { buildSolver } from './fuzz_qs_vs_fullwave.js';
 
 const c0 = 299792458, MU0 = 4e-7 * Math.PI, eta0 = 376.730313668, DB = 8.685889638;
 const a = 22.86e-3, b = 10.16e-3, sigma = 5.8e7;
@@ -123,6 +124,21 @@ console.log('-- microstrip quasi-TEM mode against the RLGC solve');
     const thin = new MicrostripSolver({ ...p, trace_thickness: 1e-6, mesh_backend: 'triangular' });
     const rt = await quiet(() => thin.solveModes(1e9, 2));
     check('a film thinner than the skin depth is flagged', rt.warnings.some(w => w.type === 'modes-loss-thin'));
+}
+
+console.log('-- stripline under air on a very lossy substrate at 48 GHz');
+{
+    // tan_delta 0.17 at 1 GHz, 0.29 here with causal materials. The radiating box modes
+    // keep a dielectric attenuation between zero and their whole attenuation.
+    const lossy = buildSolver({ tl: 'stripline', freq: 48.19e9, rq: 0, use_causal: true, w: 0.155e-3, h: 0.342e-3, t: 0.78e-6,
+        er: 5, tand: 0.172, sigma: 6.2e5, gnd_thickness: 11e-6, er_top: 1, tand_top: 0, stripline_top_h: 79e-6,
+        use_plating: false }, 'triangular');
+    const rl = await quiet(() => lossy.solveModes(48.19e9, 7, null, { shrinkDomain: true }));
+    // Whole attenuation of a mode from its eigenvalue, dB/m.
+    const total = m => DB * Math.sqrt((Math.hypot(m.g2Re, m.g2Im) + m.g2Re) / 2);
+    const bad = rl.modes.filter(m => m.alpha_d != null && !(m.alpha_d >= 0 && m.alpha_d <= 1.02 * total(m)));
+    check('dielectric attenuation of every mode is within 0..total', rl.modes.length > 2 && !bad.length,
+        `${rl.modes.length} modes` + bad.map(m => `, eps ${m.eps_eff.toFixed(3)}: ${m.alpha_d.toFixed(1)} dB/m`).join(''));
 }
 
 done();

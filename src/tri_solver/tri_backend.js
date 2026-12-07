@@ -35,7 +35,7 @@ import { buildTriFreedomMap, solveTriStatic, computeTriEnergy, refineTriMesh, re
          markTrianglesForRefinement, triP2Stiffness,
          triCoefficients, lvGrad, leGrad,
          staticToEdgeDofs, analyticSeedDofs, assembleTriFEM, assembleTriFEMDecomposed,
-         femFromDecomposition, decompositionClassEps, eigenEpsSensitivity, buildTriGauge, gaugeSeed, gaugeExpand,
+         femFromDecomposition, decompositionClassEps, eigenEpsSensitivity, eigenLossShare, buildTriGauge, gaugeSeed, gaugeExpand,
          evalFieldsAtPoint, computeTriP2Matrices, getLzOffsets } from './tri_fem.js';
 import { sweepPencil } from './mode_sweep.js';
 import { staticConductorLoss, solveConductorLoss, computeHtZZMetric,
@@ -4707,7 +4707,7 @@ export class TriBackend {
                 + 'may be missing from the list. Raise the mode count or the mesh density.' });
         }
         return {
-            modes: list.map(({ vRe, vIm, fm, ovls, dEps, ...m }) => m),   // strip eigenvectors from the summary
+            modes: list.map(({ vRe, vIm, fm, ovls, lossShare, ...m }) => m),   // strip eigenvectors from the summary
             nconv, N: Nmax, nTris: mesh.nTris, symmetry: !!this.symmetry, warnings,
             surface_wave_eps: lateral ? lateral.limit : null,
             lateral_unsettled: !!(lateral && lateral.unsettled && !floating),
@@ -4716,9 +4716,9 @@ export class TriBackend {
 
     // Attenuation of a listed mode at f in Np/m, { alpha_c, alpha_d, thin }, a part null
     // where it could not be evaluated. P: the eigensolve the mode belongs to.
-    // alpha_d: the eigensolve carries a floored dielectric loss (lossyEpsMap), so the
-    // eigenvalue is moved to the loss of lossMap, and to none, with its first-order
-    // sensitivity to the class permittivities. The difference of the two attenuations
+    // alpha_d: the eigensolve carries a floored dielectric loss (lossyEpsMap), so
+    // Im(gamma^2) is moved to the loss of lossMap, and to none, with the share each
+    // material class has in it (eigenLossShare). The difference of the two attenuations
     // is the dielectric part, without what the radiating walls take.
     // alpha_c: surface-impedance loss of the mode's H field on the conductor faces and
     // the grounded walls, with the roughness and plating of each face. thin: a
@@ -4727,17 +4727,17 @@ export class TriBackend {
         const s = this.solver, mesh = this.mesh, cr = this.condRect;
         const omega = 2 * Math.PI * f;
         const out = { alpha_c: null, alpha_d: null, thin: false };
-        if (m.dEps && P.clsTri) {
-            let tRe = m.g2Re, tIm = m.g2Im, zRe = m.g2Re, zIm = m.g2Im;
-            for (let c = 0; c < m.dEps.length; c++) {
-                const l = lossMap[P.clsTri[c]], d = m.dEps[c];
-                const used = -P.classEps[c].im, diff = used - (l.re + (l.sigma || 0) / (omega * eps0));
-                // Change of eps: j*diff to the loss of lossMap, j*used to none.
-                tRe -= d.im * diff; tIm += d.re * diff;
-                zRe -= d.im * used; zIm += d.re * used;
+        if (m.lossShare && P.clsTri) {
+            let tIm = m.g2Im, zIm = m.g2Im;
+            for (let c = 0; c < m.lossShare.length; c++) {
+                const l = lossMap[P.clsTri[c]];
+                const used = -P.classEps[c].im;
+                // Im(eps) from -used to the loss of lossMap, and to none.
+                tIm += m.lossShare[c] * (used - (l.re + (l.sigma || 0) / (omega * eps0)));
+                zIm += m.lossShare[c] * used;
             }
-            const att = (re, im) => { const g = csqrt(re, im); return g.im < 0 ? -g.re : g.re; };
-            out.alpha_d = att(tRe, tIm) - att(zRe, zIm);
+            const att = im => { const g = csqrt(m.g2Re, im); return g.im < 0 ? -g.re : g.re; };
+            out.alpha_d = att(tIm) - att(zIm);
         }
         try {
             const L = P.loss || (P.loss = { mask: buildLossEdges(mesh, P.fm, cr), proj: {}, groups: {} });
@@ -4831,7 +4831,7 @@ export class TriBackend {
             const sl = sliceModes(this.ctx, fem, k2, 1e-4, eHi, eFirst * (1 + 1e-3), cap, quick ? 80 : 320);
             const modes = sl.modes.map(m => ({ g2Re: m.g2Re, g2Im: m.g2Im, eps_eff: m.e,
                 status: spurious(m.e, fm, m.vRe, m.vIm) ? 'spurious' : 'propagating', parity, fm, vRe: m.vRe, vIm: m.vIm,
-                dEps: eigenEpsSensitivity(dec, k2, dec.classes, m.g2Re, m.g2Im, m.vRe, m.vIm) }));
+                lossShare: eigenLossShare(dec, k2, dec.classes, m.g2Re, m.vRe, m.vIm) }));
             return { parity, names, fm, N, modes, complete: sl.complete, classEps: dec.classes, clsTri: classTriangles(dec) };
         };
         // A quick result is kept where it settled the whole range.
@@ -5022,7 +5022,7 @@ export class TriBackend {
     _sweepMode(P, m, k2, classEps) {
         const { vRe, vIm } = P.sw.expand(m);
         return { g2Re: m.g2Re, g2Im: m.g2Im, vRe, vIm,
-            dEps: eigenEpsSensitivity(P.dec, k2, classEps, m.g2Re, m.g2Im, vRe, vIm) };
+            lossShare: eigenLossShare(P.dec, k2, classEps, m.g2Re, vRe, vIm) };
     }
 
     // The modes of the last sweep at freqs[i], as solveModes returns them (each with
