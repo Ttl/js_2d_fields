@@ -117,4 +117,31 @@ console.log('-- boxed microstrip to 150 GHz: curves without holes');
         top.map(m => m.eps_change == null ? '-' : m.eps_change.toExponential(0)).join(' '));
 }
 
+// Towards low frequency the pencil is ill-conditioned (k^2 against the curl-curl terms)
+// and the vector of an eigensolve carries rounding error above the sweep's residual
+// tolerance: a point solved in full must still list its modes, and a curve the basis
+// holds too little of to ask for an anchor must be followed down from the top.
+console.log('-- sweeps from low frequency: the TEM curve is complete');
+{
+    const logf = (f0, f1, n) => Array.from({ length: n }, (_, i) => f0 * (f1 / f0) ** (i / (n - 1)));
+    const { CoaxSolver } = await import('../src/coax.js');
+    const cx = new CoaxSolver({ inner_diameter: 1.612e-3, dielectric_diameter: 6.85e-3, epsilon_r: 2.8, tan_delta: 0.015, freq: 9.1e9 });
+    cx.use_causal_materials = false;
+    let freqs = logf(10e6, 9.1e9, 12);
+    let r = await quiet(() => cx.sweepModes(freqs, 6, null, {}));
+    let tem = (r.tracks || []).find(t => t.eps[freqs.length - 1] > 2.7);
+    check('coax 10 MHz - 9 GHz: the TEM curve has every point, eps_eff = eps_r', !r.error && !!tem
+        && tem.eps.every(e => e != null && Math.abs(e - 2.8) < 0.01), r.error || (tem ? tem.eps.map(e => e == null ? '-' : e.toFixed(3)).join(' ') : 'no curve'));
+    const s = mk(ms, false);
+    s.freq = 20e9;
+    freqs = logf(1e6, 20e9, 16);
+    r = await quiet(() => s.sweepModes(freqs, 6, null, {}));
+    tem = (r.tracks || []).find(t => t.eps[freqs.length - 1] != null);
+    const first = tem ? tem.eps.findIndex(e => e != null) : -1;
+    check('microstrip 1 MHz - 20 GHz: the quasi-TEM curve reaches below 10 MHz without a hole', !r.error && first >= 0 && freqs[first] < 10e6
+        && tem.eps.slice(first).every(e => e != null), r.error || (tem ? tem.eps.map(e => e == null ? '-' : e.toFixed(3)).join(' ') : 'no curve'));
+    check('a curve that does not reach the lowest frequency is warned about',
+        first === 0 || (r.warnings || []).some(w => w.type === 'sweep-curve-start'), (r.warnings || []).map(w => w.type).join(',') || 'no warning');
+}
+
 done();

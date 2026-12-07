@@ -78,14 +78,14 @@ export function scaleSpec(spec, s) {
     return out;
 }
 
-function maxEr(spec) {
+export function maxEr(spec) {
     return Math.max(1, ...['er', 'er_top', 'bs_er_bottom', 'bs_er_middle', 'bs_er_top']
         .map(k => spec[k]).filter(v => typeof v === 'number'),
         spec.use_sm ? spec.sm_er : 1, spec.use_top_diel ? spec.top_diel_er : 1);
 }
 
 // Top of the sweep: x times the first transverse resonance of the cross-section.
-function sweepTop(spec, x) {
+export function sweepTop(spec, x) {
     let H, span;
     if (spec.tl === 'broadside_stripline') {
         H = spec.bs_h_bottom + spec.bs_h_middle + spec.bs_h_top;

@@ -215,6 +215,7 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
     const HALF = 0.3;   // residual above which a reduced pair is no mode of the full pencil
     const JUNK = 0.6;   // the same on the sampled rows, with a margin for the sampling
     const anchors = new Map();   // point -> 1 targeted, 2 full
+    const MAX_PROBES = 60;
     const setup = i => {
         const f = freqs[i], k2 = (2 * Math.PI * f / c0) ** 2, classEps = classEpsAt(f);
         const eHi = 1.01 * Math.max(1, ...classEps.map(e => e.re));
@@ -231,11 +232,20 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
             }
         }
     };
-    // Full anchor: every propagating mode at freqs[i].
+    // Full anchor: every propagating mode at freqs[i]. A mode the basis already holds
+    // is not added: its vector from the eigensolve is no better than the reduced one,
+    // and at low frequency worse (the pencil is ill-conditioned there, k^2 against the
+    // curl-curl terms, and the solved vector carries rounding error far above the
+    // tolerance, which would enter the basis).
+    const anchored = new Map();   // point -> eigenvalues the full solve returned
+    const same = (a, b, k2) => Math.hypot(a.g2Re - b.g2Re, a.g2Im - b.g2Im) < 3e-4 * k2 * Math.max(1, Math.abs(a.g2Re) / k2);
     const addAnchor = i => {
         const { k2, classEps, eHi } = setup(i);
+        const modes = anchor(femFromDecomposition(dec, k2, classEps), k2, eHi, i === 0 || i === nf - 1);
+        const held = evalPoint(i).filter(passes);
         anchors.set(i, 2);
-        addModes(anchor(femFromDecomposition(dec, k2, classEps), k2, eHi, i === 0 || i === nf - 1));
+        anchored.set(i, modes.map(m => ({ g2Re: m.g2Re, g2Im: m.g2Im })));
+        addModes(modes.filter(m => !held.some(c => same(c, m, k2))));
         if (onStep) onStep({ anchors: anchors.size, basis: rp.n });
     };
     // Targeted anchor: the full-pencil modes at the half-held pairs of freqs[i] only.
@@ -244,10 +254,19 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
         anchors.set(i, 1);
         const fem = femFromDecomposition(dec, k2, classEps);
         for (const c of ev) {
-            if (!(c.res > tol && c.res < HALF)) continue;
+            if (!halfHolds(c)) continue;
             addModes(near(fem, k2, c, rp.expand(c.yRe, c.yIm).vRe));
         }
         if (onStep) onStep({ anchors: anchors.size, basis: rp.n });
+    };
+    // A reduced pair is a mode of the full pencil when its residual is within the
+    // tolerance and a few times its rounding error. Where that error is no longer
+    // small the residual decides nothing and the pair is left out.
+    const FLOOR = 4, FLOOR_MAX = 0.1;
+    const passes = c => c.res <= tol || (FLOOR * c.floor <= FLOOR_MAX && c.res <= tol + FLOOR * c.floor);
+    const halfHolds = c => {
+        if (passes(c) || !(c.res < HALF)) return false;
+        return FLOOR * c.floor <= FLOOR_MAX;
     };
     const ax = new Float64Array(N), ay = new Float64Array(N), bx = new Float64Array(N), by = new Float64Array(N);
     // Reduced eigenpairs in the propagating window at one frequency, with residuals.
@@ -279,15 +298,29 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
                 na += ax[t] * ax[t] + ay[t] * ay[t];
                 nb += bx[t] * bx[t] + by[t] * by[t];
             }
-            const res = Math.sqrt(rr) / (Math.sqrt(na) + Math.hypot(g2Re, g2Im) * Math.sqrt(nb) || 1);
-            out.push({ e, g2Re, g2Im, yRe, yIm, res });
+            const den = Math.sqrt(na) + Math.hypot(g2Re, g2Im) * Math.sqrt(nb) || 1;
+            const res = Math.sqrt(rr) / den;
+            // Rounding error of the residual itself: A v is the small difference of
+            // the curl-curl and the k^2 terms, and falls as f^2 against them.
+            let floor = 0;
+            if (res > tol && res < HALF) {
+                const { rowPtr, colIdx, valRe, valIm } = fem.csrA;
+                let s2 = 0;
+                for (let t = 0; t < N; t++) {
+                    let a = 0;
+                    for (let q = rowPtr[t]; q < rowPtr[t + 1]; q++) a += (Math.abs(valRe[q]) + Math.abs(valIm[q])) * (Math.abs(vRe[colIdx[q]]) + Math.abs(vIm[colIdx[q]]));
+                    s2 += a * a;
+                }
+                floor = 1.1e-16 * Math.sqrt(s2) / den;
+            }
+            out.push({ e, g2Re, g2Im, yRe, yIm, res, floor });
         }
         return out;
     };
     // Worst half-held pair of a point. At a full anchor the modes are in the basis and
     // whatever else the reduced pencil returns is not a mode.
     const halfHeld = (i, ev) => anchors.get(i) === 2 ? 0
-        : Math.max(0, ...ev.filter(c => c.res > tol && c.res < HALF).map(c => c.res));
+        : Math.max(0, ...ev.filter(halfHolds).map(c => c.res));
     const evs = new Array(nf).fill(null);
     const evN = new Array(nf).fill(0);   // basis size evs[i] was evaluated on
     // Add anchors until no point of the set holds a half-held pair. The accepted pairs
@@ -318,16 +351,6 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
     settle(train);
     const all = Array.from({ length: nf }, (_, i) => i);
     let unresolved = !settle(all);
-    // A mode the basis barely holds shows as a pair far off, which is no reason for an
-    // anchor, and is a mode once the basis has grown. Points last evaluated on a smaller
-    // basis are evaluated again until none is left.
-    while (!unresolved) {
-        const stale = all.filter(i => evN[i] < rp.n && anchors.get(i) !== 2);
-        if (!stale.length) break;
-        for (const i of stale) evs[i] = null;
-        unresolved = !settle(all);
-    }
-    const points = evs.map(ev => ev.filter(c => c.res <= tol).sort((a, b) => b.e - a.e).slice(0, cap));
     // Follow each mode along the sweep by the overlap of its reduced coordinates (the
     // basis is orthonormal and only grows, so shorter coordinates are zero-padded).
     const overlap = (a, b) => {
@@ -341,6 +364,67 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
         for (let j = 0; j < b.yRe.length; j++) nb += b.yRe[j] ** 2 + b.yIm[j] ** 2;
         return Math.hypot(re, im) / Math.sqrt(na * nb || 1);
     };
+    // At a full anchor the modes are those the eigensolve returned, whatever residual
+    // its rounding error leaves them with.
+    const isMode = (c, i) => passes(c) || (c.res < HALF && anchors.get(i) === 2
+        && anchored.get(i).some(a => same(a, c, (2 * Math.PI * freqs[i] / c0) ** 2)));
+    // A mode at one point with none like it at the next is looked for there, with a
+    // solve beside its eigenvalue from its vector: the basis may hold so little of it
+    // there that its pair is far off, which asks for no anchor. A curve ends this way
+    // only at its cutoff or at the mode cap, and each end costs one such solve.
+    const tried = new Set();
+    let probes = 0;
+    const follow = () => {
+        let grown = false;
+        for (let i = 0; i < nf; i++) {
+            const here = evs[i].filter(c => isMode(c, i));
+            if (!here.length) continue;
+            const k2i = setup(i).k2;
+            for (const j of [i - 1, i + 1]) {
+                if (j < 0 || j >= nf || anchors.get(j) === 2) continue;
+                const there = evs[j].filter(c => isMode(c, j));
+                if (there.length >= cap) continue;
+                for (const m of here) {
+                    const key = `${i}>${j}:${Math.round(m.e * 1e4)}`;
+                    if (probes >= MAX_PROBES || tried.has(key) || there.some(q => overlap(m, q) > 0.5)) continue;
+                    tried.add(key);
+                    probes++;
+                    const { k2, classEps } = setup(j), n0 = rp.n;
+                    addModes(near(femFromDecomposition(dec, k2, classEps), k2,
+                        { g2Re: m.g2Re * k2 / k2i, g2Im: m.g2Im * k2 / k2i }, rp.expand(m.yRe, m.yIm).vRe));
+                    if (rp.n > n0) grown = true;
+                }
+            }
+        }
+        if (grown && onStep) onStep({ anchors: anchors.size, basis: rp.n });
+        return grown;
+    };
+    // A mode the basis barely holds shows as a pair far off, which is no reason for an
+    // anchor, and is a mode once the basis has grown. Points last evaluated on a smaller
+    // basis are evaluated again until none is left.
+    for (;;) {
+        while (!unresolved) {
+            const stale = all.filter(i => evN[i] < rp.n && anchors.get(i) !== 2);
+            if (!stale.length) break;
+            for (const i of stale) evs[i] = null;
+            unresolved = !settle(all);
+        }
+        if (unresolved || !follow()) break;
+    }
+    const held = evs.map((ev, i) => ev.filter(c => isMode(c, i)));
+    // Towards low frequency the eigensolves lose accuracy (see addAnchor) and neither
+    // the basis nor an anchor brings the residual of a mode down to the tolerance,
+    // while its eigenvalue stays right. A half-held pair that continues a mode of the
+    // point beside it, same vector and eps_eff, is that mode.
+    const carry = (i, j) => {
+        for (const c of evs[j]) {
+            if (held[j].includes(c) || !(c.res < HALF) || held[j].some(q => overlap(q, c) > 0.5)) continue;
+            if (held[i].some(m => overlap(m, c) > 0.9 && Math.abs(m.e - c.e) < 0.02 * Math.max(1, m.e))) held[j].push(c);
+        }
+    };
+    for (let i = nf - 2; i >= 0; i--) carry(i + 1, i);
+    for (let i = 1; i < nf; i++) carry(i - 1, i);
+    const points = held.map(h => h.sort((a, b) => b.e - a.e).slice(0, cap));
     let nTracks = 0, prev = [];
     for (const pt of points) {
         const pairs = [];

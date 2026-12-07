@@ -4981,6 +4981,32 @@ export class TriBackend {
                 'The mode sweep ran out of anchor solves before every mode settled: part of a curve may be missing. '
                 + 'Sweep a narrower band.' });
         }
+        // A curve that starts above its cutoff: with d(beta^2)/d(k^2) <= max eps_r the
+        // mode is inside the window at the point before, or the curve starts flat where
+        // a mode near its cutoff rises steeply. The sweep did not resolve it there
+        // (towards low frequency the mode solve loses accuracy, and a mode that
+        // radiates strongly into an open wall is not settled by the search).
+        let lost = -1;
+        for (const P of pencils) {
+            const mine = tracks.slice(P.trackBase, P.trackBase + P.sw.nTracks);
+            for (const t of mine) {
+                const a = t.eps.findIndex(e => e != null);
+                if (a < 1 || mine.filter(q => q.eps[a - 1] != null).length >= nev) continue;
+                const eHi = Math.max(1, ...P.classEpsAt(freqs[a]).map(e => e.re));
+                const bound = eHi - (eHi - t.eps[a]) * (freqs[a] / freqs[a - 1]) ** 2;
+                const next = t.eps[a + 1];
+                const flat = next == null ? -Infinity
+                    : t.eps[a] - Math.abs(next - t.eps[a]) * (freqs[a] - freqs[a - 1]) / (freqs[a + 1] - freqs[a]);
+                if (Math.max(bound, flat) > eLo + 0.02 * eHi) lost = Math.max(lost, a - 1);
+            }
+        }
+        if (lost >= 0) {
+            const f = freqs[lost];
+            warnings.push({ type: 'sweep-curve-start', message:
+                `A mode could not be followed down to ${f >= 1e9 ? (f / 1e9).toPrecision(3) + ' GHz' : (f / 1e6).toPrecision(3) + ' MHz'}`
+                + ' although it should propagate there: its curve starts above that frequency. The mode solve loses '
+                + 'accuracy towards low frequency, and modes that radiate strongly into an open boundary are not always found.' });
+        }
         if (classMiss) {
             warnings.push({ type: 'sweep-causal', message:
                 'The causal material model could not be followed along the sweep (two materials share their '

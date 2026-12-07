@@ -16,7 +16,7 @@ import { Worker, isMainThread, parentPort, workerData } from 'worker_threads';
 import os from 'os';
 
 // Fuzzers that export parseArgs, printHeader, drawCases, evaluateCase and printSummary.
-const FUZZERS = { qs: './fuzz_qs_vs_fullwave.js', self: './fuzz_fullwave_self.js' };
+const FUZZERS = { qs: './fuzz_qs_vs_fullwave.js', self: './fuzz_fullwave_self.js', modes: './fuzz_modes_sweep.js' };
 const argv = process.argv.slice(2);
 let fuzzer = isMainThread ? 'qs' : workerData.fuzzer;
 const fIdx = argv.indexOf('--fuzzer');
