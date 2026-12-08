@@ -1422,6 +1422,7 @@ async function runModesSolve() {
                 freq = sw.freqs[modesSweepIdx];
                 setModesFreq(freq);
                 log(`Mode sweep: ${sw.tracks.length} modes over ${sw.freqs.length} points from ${sw.anchors.length} full solves (N=${sw.N}, ${sw.nTris} triangles).`);
+                logModesRefine(sw.refine, p.max_nodes, sw.freqs[sw.freqs.length - 1]);
             }
         } else {
             ({ result } = await workerJob('modes', { params: p, freq, nev, refineOpts }, onProgress));
@@ -1447,6 +1448,7 @@ async function runModesSolve() {
             const cont = nCont ? `, ${nCont} continuum` : '';
             setModesStatus(`${result.modes.length} modes, ${nProp} propagating${cont} (N=${result.N}, ${result.nTris} triangles).`);
             log(`Found ${result.modes.length} modes (${nProp} propagating${cont}).`);
+            if (!modesSweep) logModesRefine(result.refine, p.max_nodes, null);
             if (result.surface_wave_eps != null) log(`Wave of the layer stack at the open side walls: eps_eff ${result.surface_wave_eps.toFixed(3)}.`);
         }
         renderModesTable();
@@ -1592,6 +1594,28 @@ function renderModesSweepPlot() {
     }
 }
 
+// Log how the mesh refinement of a Modes solve ended (TriBackend._modesRefineSummary):
+// the last-pass change against the tolerance and what stopped the passes. fTop: the
+// frequency a sweep was refined at.
+function logModesRefine(rf, maxNodesK, fTop) {
+    if (!rf || !rf.stop) return;
+    const pct = v => (100 * v).toPrecision(2) + ' %';
+    const how = {
+        converged: 'converged',
+        iterations: 'stopped at Max Iterations',
+        budget: `stopped at Max Nodes (${maxNodesK}k)`,
+        memory: 'stopped at the eigensolver memory limit',
+        user: 'stopped by user',
+    }[rf.stop] || rf.stop;
+    const change = rf.change != null
+        ? `largest eps_eff change over the last pass ${pct(rf.change)} (tolerance ${pct(rf.tol)})`
+        : 'the last two passes did not hold the same modes, so no change is measured';
+    const at = fTop != null ? ` at ${formatValueWithUnit(fTop, 'GHz')}` : '';
+    const ok = rf.stop === 'converged';
+    log(`${ok ? '' : '⚠ '}Modes mesh${at}: ${how} after ${rf.passes + 1} passes, ${change}.`
+        + (ok ? '' : ' The tolerance is not met: raise Max Nodes / Max Iterations.'));
+}
+
 function setModesStatus(msg) {
     const el = document.getElementById('modes-status');
     if (el) el.textContent = msg;
@@ -1648,7 +1672,7 @@ function renderModesTable() {
     // Symmetry-plane wall of a half-domain solve: magnetic (even) or electric (odd).
     const hasParity = modesResult.modes.some(m => m.parity);
     let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th>'
-        + '<th title="Change of the effective permittivity over the last mesh refinement pass. In a sweep the mesh is refined at the Stop frequency and the change of the curve there is listed.">&Delta; pass</th><th>overlap</th>'
+        + '<th>overlap</th>'
         + '<th title="Conductor attenuation in dB/m: surface-impedance loss of the mode on the conductor faces and the grounded walls">&alpha;<sub>c</sub></th>'
         + '<th title="Dielectric attenuation in dB/m">&alpha;<sub>d</sub></th>'
         + (hasParity ? '<th title="Wall on the symmetry plane: magnetic (even) or electric (odd)">sym</th>' : '')
@@ -1660,7 +1684,7 @@ function renderModesTable() {
         // the raw eigensolve index (m.idx) is not meaningful to the user.
         html += `<tr class="${m.status}" data-idx="${i}">` +
             `<td>${i}</td><td class="status">${STATUS_LABEL[m.status] || m.status}${star}</td>` +
-            `<td>${eeff}</td><td>${m.eps_change != null ? m.eps_change.toExponential(0) : '–'}</td><td>${m.overlap.toFixed(3)}</td>` +
+            `<td>${eeff}</td><td>${m.overlap.toFixed(3)}</td>` +
             `<td>${fmtAlpha(m.alpha_c)}</td><td>${fmtAlpha(m.alpha_d)}</td>` +
             (hasParity ? `<td>${m.parity || ''}</td>` : '') + '</tr>';
     });

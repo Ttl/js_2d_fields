@@ -1833,7 +1833,7 @@ export class TriBackend {
         let prev = null, prevEnergy = null;
         // How the loop ended, for diagnostics: passes run, the stop reason and the
         // number of certificates a tripped gate asked for.
-        const refineStats = { passes: 0, stop: null, gateCerts: 0 };
+        const refineStats = { passes: 0, stop: null, gateCerts: 0, change: null, tol: refTol };
         this.refineStats = refineStats;
         for (let it = 0; it <= maxIters; it++) {
             refineStats.passes = it;
@@ -1968,6 +1968,7 @@ export class TriBackend {
                 for (let i = 0; i < energy.length; i++) energyRel = Math.max(energyRel, Math.abs(energy[i] - prevEnergy[i]) / Math.max(Math.abs(prevEnergy[i]), 1e-300));
             }
             prev = conv; prevEnergy = energy;
+            refineStats.change = isFinite(maxRel) ? maxRel : null;
             if (certQ0.length) this._passEnergies = { mesh, q: certQ0 };
             this._passWork = this._isWG ? null : passWork;
             // Report the pass and yield, so the UI paints each pass as it happens.
@@ -4709,6 +4710,7 @@ export class TriBackend {
         return {
             modes: list.map(({ vRe, vIm, fm, ovls, lossShare, ...m }) => m),   // strip eigenvectors from the summary
             nconv, N: Nmax, nTris: mesh.nTris, symmetry: !!this.symmetry, warnings,
+            refine: fresh ? this._modesRefineSummary() : null,
             surface_wave_eps: lateral ? lateral.limit : null,
             lateral_unsettled: !!(lateral && lateral.unsettled && !floating),
         };
@@ -5015,7 +5017,7 @@ export class TriBackend {
         const anchors = [...new Set(pencils.flatMap(P => P.sw.anchors))].sort((a, b) => a - b).map(i => freqs[i]);
         return { freqs, tracks: tracks.map(({ last, ...t }) => t), anchors,
             basis: Math.max(0, ...pencils.map(P => P.sw.basis)), N: Math.max(0, ...pencils.map(P => P.N)),
-            nTris: mesh.nTris, symmetry: !!this.symmetry, warnings };
+            nTris: mesh.nTris, symmetry: !!this.symmetry, warnings, refine: this._modesRefineSummary() };
     }
 
     // Mode m of a swept pencil P at k^2 on the full mesh, as _modesLoss takes it.
@@ -5102,6 +5104,15 @@ export class TriBackend {
             if (cur.length !== prev.length || cur.length !== mine.length) continue;
             mine.forEach((m, k) => { m.eps_change = Math.abs(cur[k].e - prev[k].e); });
         }
+    }
+
+    // How the mesh refinement of a Modes solve ended: { stop, passes, change, tol }.
+    // stop: 'converged' | 'iterations' | 'budget' | 'memory' | 'user', change: the gate
+    // quantity of the last pass (largest relative change of eps_eff over the modes,
+    // null when the passes did not hold the same modes), tol: the gate tolerance.
+    _modesRefineSummary() {
+        const rs = this.refineStats || {};
+        return { stop: rs.stop ?? null, passes: rs.passes ?? 0, change: rs.change ?? null, tol: rs.tol ?? null };
     }
 
     // Strips of cross-section in front of the open side walls: from the last edge of a
