@@ -4939,9 +4939,22 @@ export class TriBackend {
             }
         } catch (e) { return { freqs, tracks: [], anchors: [], error: String(e && e.message || e) }; }
         this._sweep = { freqs, nev, abc, pencils };
+        // The mode cap holds over the parities together, as in the list of a single
+        // frequency: the nev modes with the highest eps_eff stay at each point.
+        if (pencils.length > 1) {
+            for (let i = 0; i < nf; i++) {
+                const all = pencils.flatMap(P => P.sw.points[i].map(m => m.e)).sort((x, y) => y - x);
+                if (all.length <= nev) continue;
+                const eMin = all[nev - 1];
+                let room = nev;
+                for (const P of pencils) {
+                    P.sw.points[i] = P.sw.points[i].filter(m => m.e >= eMin && room-- > 0);
+                }
+            }
+        }
         // Tracks of all pencils, and their statuses from the classified list at the
         // highest frequency each reaches.
-        const tracks = [];
+        let tracks = [];
         for (const P of pencils) {
             P.trackBase = tracks.length;
             for (let t = 0; t < P.sw.nTracks; t++) tracks.push({ parity: P.parity, status: 'propagating', eps: new Array(nf).fill(null),
@@ -4963,6 +4976,12 @@ export class TriBackend {
                 });
             });
         }
+        // Curves the cap left without a point are dropped: trackMap takes the index of
+        // a pencil's track (trackBase + track) to that of its curve.
+        const allTracks = tracks;
+        const trackMap = this._sweep.trackMap = new Array(allTracks.length).fill(-1);
+        tracks = [];
+        allTracks.forEach((t, k) => { if (t.last >= 0) { trackMap[k] = tracks.length; tracks.push(t); } });
         for (const i of [...new Set(tracks.map(t => t.last))].filter(i => i >= 0)) {
             const r = this.inspectSweep(i);
             for (const m of r.modes || []) {
@@ -4990,10 +5009,10 @@ export class TriBackend {
         // radiates strongly into an open wall is not settled by the search).
         let lost = -1;
         for (const P of pencils) {
-            const mine = tracks.slice(P.trackBase, P.trackBase + P.sw.nTracks);
+            const mine = allTracks.slice(P.trackBase, P.trackBase + P.sw.nTracks);
             for (const t of mine) {
                 const a = t.eps.findIndex(e => e != null);
-                if (a < 1 || mine.filter(q => q.eps[a - 1] != null).length >= nev) continue;
+                if (a < 1 || tracks.filter(q => q.eps[a - 1] != null).length >= nev) continue;
                 const eHi = Math.max(1, ...P.classEpsAt(freqs[a]).map(e => e.re));
                 const bound = eHi - (eHi - t.eps[a]) * (freqs[a] / freqs[a - 1]) ** 2;
                 const next = t.eps[a + 1];
@@ -5044,7 +5063,7 @@ export class TriBackend {
             return { parity: P.parity, names: P.names, fm: P.fm, N: P.N, complete: true, classEps, clsTri: P.clsTri, loss,
                 modes: P.sw.points[i].map(m => {
                     const sm = this._sweepMode(P, m, k2, classEps);
-                    return { ...sm, eps_eff: m.e, track: P.trackBase + m.track,
+                    return { ...sm, eps_eff: m.e, track: sw.trackMap ? sw.trackMap[P.trackBase + m.track] : P.trackBase + m.track,
                         status: spurious(m.e, P.fm, sm.vRe, sm.vIm) ? 'spurious' : 'propagating', parity: P.parity, fm: P.fm };
                 }) };
         });
