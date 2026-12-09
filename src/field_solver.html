@@ -1549,10 +1549,9 @@
     window.formatValueWithUnit = formatValueWithUnit;
     window.getDefaultUnit = getDefaultUnit;
     // restoreSettings (app_solver.js) sets tl_type before the backend dropdown and the
-    // sweep checkboxes, so it must re-run both locks once every input is in place,
+    // sweep options, so it must re-run both locks once every input is in place,
     // otherwise a restored link can leave a full-wave-only type on the quasi-static
-    // backend, or leave "Interpolating sweep" ticked-but-disabled on a waveguide (the
-    // key is excluded from those links, so it restores to the global default of on).
+    // backend.
     // Assign the hoisted declarations directly: wrapping one in an arrow
     // (`() => enforceBackendForType()`) overwrites the very global the arrow then
     // resolves, giving infinite recursion.
@@ -2178,41 +2177,13 @@
         enforceSweepOptionsForType();
     }
 
-    // The interpolating sweep assumes a smooth non-vanishing RLGC set. A waveguide's shunt
-    // C crosses zero at cutoff, so the interpolator's relative-error test explodes there
-    // and after its single eigensolve every sweep point is analytic anyway, so there is
-    // nothing to save. Lock it off, swap the S-parameter reference-impedance box for the
-    // "Z0 (modal)" label (that medium ignores the box entirely), and expose the modal-Z0
-    // help next to the results selector. Called from toggleParameterVisibility and, via
-    // window, from the end of restoreSettings, which sets tl_type before the checkboxes,
-    // so a restored link would otherwise leave the sweep box ticked-but-disabled.
+    // A waveguide's S-parameters are referenced to the modal impedance: swap the
+    // reference-impedance box for the "Z0 (modal)" label (that medium ignores the box
+    // entirely), and expose the modal-Z0 help next to the results selector. Called from
+    // toggleParameterVisibility and, via window, from the end of restoreSettings, which
+    // sets tl_type before the other inputs.
     function enforceSweepOptionsForType() {
         const isWG = document.getElementById('tl_type').value === 'rect_waveguide';
-        const chk = document.getElementById('chk_interp_sweep');
-        if (chk) {
-            // The user's choice is kept while the waveguide locks the box and put back
-            // when another line type is selected. This runs on every visibility update,
-            // so the choice is only taken when the lock first engages.
-            let want = null;
-            if (isWG) {
-                if (!chk.disabled) chk.dataset.savedChecked = chk.checked ? '1' : '0';
-                want = false;
-            } else if (chk.disabled && chk.dataset.savedChecked !== undefined) {
-                want = chk.dataset.savedChecked === '1';
-                delete chk.dataset.savedChecked;
-            }
-            chk.disabled = isWG;
-            if (want !== null && chk.checked !== want) {
-                chk.checked = want;
-                // Setting .checked in script fires no event, and the tolerance row's
-                // visibility is driven by one — so it would stay open with the box off.
-                chk.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-            const row = chk.closest('.control-group') || chk.parentElement;
-            if (row) row.title = isWG
-                ? 'Not applicable to a waveguide — every sweep point is already analytic'
-                : '';
-        }
         const zBox = document.getElementById('sparam-z-ref-label');
         const zModal = document.getElementById('sparam-z-ref-modal');
         if (zBox) zBox.style.display = isWG ? 'none' : '';

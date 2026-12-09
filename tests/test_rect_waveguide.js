@@ -32,6 +32,7 @@
 import { RectWaveguideSolver } from '../src/rect_waveguide.js';
 import { calculate_Zrough, calculate_Zrough_layered } from '../src/surface_roughness.js';
 import { computeSParamsSingleEnded, sParamTodB } from '../src/sparameters.js';
+import { createInterpolatingSweep, ModelSweep } from '../src/interpolating_sweep.js';
 import { check, quiet, done } from './helpers.js';
 
 const EPS0 = 8.854187817e-12, MU0 = 4e-7 * Math.PI;
@@ -443,6 +444,80 @@ console.log('\n=== ridged waveguide ===');
     near('ridged, filled: fc scales with 1/sqrt(er)', mf.fc, C0 * kf / (2 * Math.PI * Math.sqrt(er)), 0.01);
     near('ridged, filled: alpha_d', mf.alpha_d, NP_TO_DB * k0 * k0 * er * tand / (2 * Math.sqrt(k0 * k0 * er - kf * kf)), 0.3);
     check('ridged, filled: rounding the ridge raises kc', kf > kcOf(dbl), pct(kf, kcOf(dbl)));
+}
+
+// ---------------------------------------------------------------- interpolating sweep
+// The sweep splines the wall-loss factor alone and evaluates everything else in closed
+// form, so it must reproduce the per-point solve across cutoff, with far fewer wall
+// integrals than output points.
+console.log('\n=== interpolating sweep ===');
+{
+    const sweepOf = async (s, f0, f1, n = 60) => {
+        const fs = Array.from({ length: n }, (_, i) => f0 + (f1 - f0) * i / (n - 1));
+        const sweep = createInterpolatingSweep(s, null, { tolerance: 0.005 });
+        const solves = await quiet(() => sweep.run(f0, f1));
+        const rows = await quiet(() => sweep.buildResults(fs));
+        const exact = [];
+        for (const f of fs) exact.push(await quiet(() => s.computeAtFrequency(f)));
+        let worst = 0, shape = true, warn = true;
+        rows.forEach((row, i) => {
+            const a = row.result.modes[0], b = exact[i].modes[0];
+            const pairs = [[a.Z0, b.Z0], [a.eps_eff, b.eps_eff], [a.alpha_c, b.alpha_c], [a.alpha_d, b.alpha_d],
+                [a.alpha_total, b.alpha_total], [a.L_internal, b.L_internal], [a.Zc.re, b.Zc.re], [a.Zc.im, b.Zc.im],
+                ...['R', 'L', 'G', 'C'].map(k => [a.RLGC[k], b.RLGC[k]])];
+            for (const [x, y] of pairs) {
+                if (Number.isNaN(y)) { if (!Number.isNaN(x)) shape = false; continue; }
+                worst = Math.max(worst, Math.abs(x - y) / Math.max(Math.abs(y), 1e-300));
+            }
+            if (a.belowCutoff !== b.belowCutoff || a.self_referenced !== true || a.fc !== b.fc) shape = false;
+            const types = (r) => (r.warnings || []).map(w => w.type).sort().join();
+            if (types(row.result) !== types(exact[i])) warn = false;
+        });
+        return { sweep, solves, worst, shape, warn, n };
+    };
+
+    // Across cutoff and into the over-moded range, rough plated wall.
+    const s = await build({ rq: 0.5e-6, plating: { sigma: 4.1e7, thickness: 2e-6, all: true } });
+    check('waveguide sweeps with its own model', s.allow_interp_sweep !== false
+        && createInterpolatingSweep(s, null) instanceof ModelSweep);
+    const r = await sweepOf(s, 4e9, 20e9);
+    check('interpolated sweep matches the per-point solve', r.worst < 1e-6, `worst ${r.worst.toExponential(2)}`);
+    check('interpolated sweep keeps the cutoff break and the result fields', r.shape);
+    check('interpolated sweep carries the per-point warnings', r.warn
+        && r.sweep.warnings.some(w => w.type === 'wg-cutoff') && r.sweep.warnings.some(w => w.type === 'wg-overmoded'));
+    check('interpolated sweep needs few wall integrals', r.solves > 0 && r.solves <= 15, `${r.solves} for ${r.n} points`);
+
+    // Entirely below cutoff: nothing to sample, every point still evaluated.
+    const below = await sweepOf(s, 2e9, 6e9, 9);
+    check('sweep below cutoff takes no sample', below.solves === 0 && below.shape && below.worst === 0,
+        `${below.solves} solves`);
+
+    // A sweep that ends a hair above cutoff.
+    const fc = (await at(s, 10e9)).fc;
+    const edge = await sweepOf(s, 0.9 * fc, fc * (1 + 5e-5), 9);
+    check('sweep ending just above cutoff', edge.solves === 1 && edge.shape && edge.worst < 1e-3,
+        `${edge.solves} solves, worst ${edge.worst.toExponential(2)}`);
+
+    // Causal fill: the permittivity, and with it the cutoff, moves along the sweep.
+    const cs = new RectWaveguideSolver({ width: A, height: B, sigma_cond: SIG, freq: 10e9, epsilon_r: 3.5, tan_delta: 0.01 });
+    cs.use_causal_materials = true;
+    await quiet(() => cs.solve_adaptive({ max_nodes: 20000 }));
+    const c = await sweepOf(cs, 2e9, 12e9);
+    check('causal fill: interpolated sweep matches the per-point solve', c.worst < 1e-3 && c.shape && c.warn,
+        `worst ${c.worst.toExponential(2)}, ${c.solves} solves`);
+
+    // Sharp ridge tips: the corner model depends on the skin depth, so the factor is
+    // no longer a straight line and the tolerance is what holds.
+    const rg = await quiet(async () => {
+        const g = new RectWaveguideSolver({ width: A, height: B, sigma_cond: SIG, freq: 10e9,
+            ridge_top: true, ridge_bottom: true, ridge_width: 5e-3, ridge_gap: 2e-3 });
+        g.use_causal_materials = false;
+        await g.solve_adaptive({ max_nodes: 20000 });
+        return g;
+    });
+    const g = await sweepOf(rg, 2e9, 20e9, 40);
+    check('ridged: interpolated sweep within tolerance', g.worst < 0.005 && g.shape,
+        `worst ${g.worst.toExponential(2)}, ${g.solves} solves`);
 }
 
 done();

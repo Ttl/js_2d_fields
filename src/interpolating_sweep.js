@@ -613,4 +613,96 @@ class InterpolatingSweep {
     }
 }
 
-export { CubicSpline, InterpolatingSweep };
+/**
+ * Interpolating sweep of a solver that brings its own frequency model.
+ *
+ * The RLGC of some media cannot be splined (a waveguide's C crosses zero at cutoff and
+ * nothing is defined below it), but all of it follows in closed form from a few smooth
+ * quantities. solver.sweepModel() returns
+ *   range(fMin, fMax)   -> [lo, hi], the frequencies to sample between, or null when no
+ *                          output point needs a sample
+ *   sample(result)      -> { key: value }, the smooth quantities of an exact solve
+ *   evaluate(f, values) -> the result at f from interpolated quantities (synchronous,
+ *                          values null when nothing was sampled)
+ *   axis(f)             -> optional spline abscissa, increasing in f, in which the
+ *                          quantities are closest to straight lines (default log10 f)
+ * Sampling, refinement and the error test are those of InterpolatingSweep, on the
+ * model's quantities.
+ */
+class ModelSweep extends InterpolatingSweep {
+    constructor(solver, cachedResults, options = {}) {
+        super(solver, cachedResults, options);
+        this.model = solver.sweepModel();
+        this.sampleWarnings = [];
+        this.tRange = null;
+    }
+
+    _addSample(freq, tKey, result) {
+        if (result && result.warnings) this.sampleWarnings.push(...result.warnings);
+        this.samplePoints.set(tKey ?? Math.log10(freq), this.model.sample(result));
+        return result;
+    }
+
+    _buildSplines() {
+        const entries = [...this.samplePoints.entries()].sort((a, b) => a[0] - b[0]);
+        const ts = entries.map(e => e[0]);
+        const xs = ts.map(t => this._axis(t));
+        this.splines = {};
+        for (const key of Object.keys(entries[0][1])) {
+            const v = entries.map(e => e[1][key]);
+            this.splines[key] = ts.length > 1 ? new CubicSpline(xs, v) : { evaluate: () => v[0] };
+        }
+        this.tRange = [ts[0], ts[ts.length - 1]];
+    }
+
+    // Spline abscissa of the sample at log-frequency t.
+    _axis(t) {
+        return this.model.axis ? this.model.axis(Math.pow(10, t)) : t;
+    }
+
+    // Outside the sampled range the end value is held.
+    _evaluateSplines(t) {
+        const x = this._axis(Math.min(this.tRange[1], Math.max(this.tRange[0], t)));
+        return Object.fromEntries(Object.entries(this.splines).map(([k, sp]) => [k, sp.evaluate(x)]));
+    }
+
+    _computeError(exact, interpolated) {
+        let maxErr = 0;
+        for (const key of Object.keys(exact)) {
+            const err = Math.abs(exact[key] - interpolated[key]) / Math.max(Math.abs(exact[key]), 1e-300);
+            if (err > maxErr) maxErr = err;
+        }
+        return maxErr;
+    }
+
+    async run(fMin, fMax, callbacks = {}) {
+        const r = this.model.range(fMin, fMax);
+        if (!r) return 0;
+        if (r[1] > r[0]) return super.run(r[0], r[1], callbacks);
+        await this._computeExact(r[1]);
+        this._buildSplines();
+        return this.samplePoints.size;
+    }
+
+    buildResults(frequencies) {
+        const warnings = [...this.sampleWarnings];
+        const results = frequencies.map(freq => {
+            const values = this.splines ? this._evaluateSplines(Math.log10(freq)) : null;
+            this.solver.freq = freq;
+            const result = this.model.evaluate(freq, values);
+            if (result && result.warnings) warnings.push(...result.warnings);
+            return { freq, result };
+        });
+        this.warnings = warnings.length ? warnings : null;
+        return results;
+    }
+}
+
+// The interpolating sweep for a solver: its own frequency model when it has one.
+function createInterpolatingSweep(solver, cachedResults, options = {}) {
+    return typeof solver.sweepModel === 'function'
+        ? new ModelSweep(solver, cachedResults, options)
+        : new InterpolatingSweep(solver, cachedResults, options);
+}
+
+export { CubicSpline, InterpolatingSweep, ModelSweep, createInterpolatingSweep };

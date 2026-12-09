@@ -39,7 +39,7 @@
 // (a plot) starts stopped. The worker only sees the message between WASM calls.
 
 import { buildSolverFromParams } from './solver_factory.js';
-import { InterpolatingSweep } from './interpolating_sweep.js';
+import { InterpolatingSweep, createInterpolatingSweep } from './interpolating_sweep.js';
 import { channelLowFreq } from './eye/channel_grid.js';
 import { hasConductiveDielectric } from './conductive_dielectric.js';
 
@@ -268,7 +268,7 @@ async function jobSimulate({ params, frequencies, opts }) {
         }
         log(`Interpolating sweep (tolerance ${(tolerance * 100)}%)...`);
 
-        const sweep = new InterpolatingSweep(solver, cachedResults, { tolerance });
+        const sweep = createInterpolatingSweep(solver, cachedResults, { tolerance });
 
         const SWEEP_START = MESH_FRACTION, EST_TOTAL_POINTS = EST_SWEEP_POINTS, POINT_CAP = 0.9;
         const setSweep = (frac, text) =>

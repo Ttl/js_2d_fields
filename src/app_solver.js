@@ -505,14 +505,11 @@ const COAX_EXCLUDED_KEYS = new Set([
 ]);
 
 // Rectangular waveguide: the walls are the domain boundary, exactly as for coax, so the
-// same board-stackup and enclosure options are meaningless. The interpolating sweep is
-// excluded too, it is forced off for this type (see toggleParameterVisibility).
+// same board-stackup and enclosure options are meaningless.
 const WAVEGUIDE_EXCLUDED_KEYS = new Set([
     ...COAX_EXCLUDED_KEYS,
-    // Both are forced/ignored for this type: the sweep is analytic after one eigensolve
-    // so interpolation is off, and the S-parameters are referenced to the modal impedance
-    // rather than to sparam_z_ref.
-    'interp_sweep', 'interp_tolerance', 'sparam_z_ref',
+    // Ignored for this type: the S-parameters are referenced to the modal impedance.
+    'sparam_z_ref',
     // No time-domain simulation of a waveguide.
     ...Object.keys(EYE_DEFAULTS),
 ]);
@@ -675,11 +672,10 @@ function restoreSettings(settings) {
         }
         setCustomGeometryText(fullSettings.custom_geom || '');
 
-        // tl_type is restored above the backend dropdown and the sweep checkboxes, so both
+        // tl_type is restored above the backend dropdown and the sweep options, so both
         // locks have to run once every input is in place, otherwise a stale or
         // hand-edited link can leave a full-wave-only type selected with the quasi-static
-        // backend (which cannot mesh it), or leave the interpolating sweep ticked on a
-        // medium that does not support it.
+        // backend (which cannot mesh it).
         if (window.enforceBackendForType) window.enforceBackendForType();
         if (window.enforceSweepOptionsForType) window.enforceSweepOptionsForType();
         syncCheckboxSections();

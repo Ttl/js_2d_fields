@@ -2441,26 +2441,39 @@ export class TriBackend {
     // all, so every wall edge would silently fall through to bare metal. The wall is ONE
     // continuous surface, so a single scalar Zs.re/Rs scaling is exact, the same
     // convention the per-face groups use on the quasi-TEM path.
-    _wgConductorLoss(mesh, wg, f, beta, Zpv) {
+    //
+    // lossW, when given, replaces the wall integral: the smooth-metal R_ac * beta^2 / Rs
+    // (returned as lossW by an evaluated call). For a fixed mode pattern H_z scales as
+    // 1/omega and H_t as beta/omega, so this is c1 + c2*beta^2 up to the corner model of
+    // sharp ridge tips, finite at cutoff and smooth in f: the quantity the interpolating
+    // sweep splines (see wgSweepModel).
+    _wgConductorLoss(mesh, wg, f, beta, Zpv, lossW = null) {
         const s = this.solver;
         const sigma = s.sigma_cond ?? 5.8e7;
         const omega = 2 * Math.PI * f;
-        if (!(beta > 0)) return { alpha_c_np: 0, R_ac: 0, X_ac: 0 };
-        const { projH, P } = this._wgProjectH(mesh, wg, f, beta);
-        if (!(P > 1e-30)) {
-            this._warnOnce({ type: 'wg-loss-failed', freq: f, message:
-                'The waveguide conductor-loss evaluation failed at this frequency: the reported ' +
-                'conductor loss is zero.' });
-            return { alpha_c_np: 0, R_ac: 0, X_ac: 0 };
-        }
-        // The wall ring is a ground with no DC term and is not passed. Its only corners
-        // with a field singularity are sharp ridge tips, which the solver lists.
-        const loss = solveConductorLoss(s.wall_corner_rects || [], f, sigma, mesh, wg.fm,
-            wg.vRe, wg.vIm, -beta * beta, 0, P, Zpv, mesh.epsMap, wg.lossMask,
-            projH, this.ctx.wasmSolver);
-        // Surface finish: smooth-metal Rs is what solveConductorLoss assumed.
+        if (!(beta > 0)) return { alpha_c_np: 0, R_ac: 0, X_ac: 0, lossW: 0 };
         const delta = Math.sqrt(2 / (omega * MU0 * sigma));
         const Rs = 1 / (sigma * delta);
+        let loss;
+        if (lossW != null) {
+            const R_ac = lossW * Rs / (beta * beta);
+            loss = { R_ac, alpha_c: R_ac / (2 * Zpv) };
+        } else {
+            const { projH, P } = this._wgProjectH(mesh, wg, f, beta);
+            if (!(P > 1e-30)) {
+                this._warnOnce({ type: 'wg-loss-failed', freq: f, message:
+                    'The waveguide conductor-loss evaluation failed at this frequency: the reported ' +
+                    'conductor loss is zero.' });
+                return { alpha_c_np: 0, R_ac: 0, X_ac: 0, lossW: 0 };
+            }
+            // The wall ring is a ground with no DC term and is not passed. Its only corners
+            // with a field singularity are sharp ridge tips, which the solver lists.
+            loss = solveConductorLoss(s.wall_corner_rects || [], f, sigma, mesh, wg.fm,
+                wg.vRe, wg.vIm, -beta * beta, 0, P, Zpv, mesh.epsMap, wg.lossMask,
+                projH, this.ctx.wasmSolver);
+            lossW = loss.R_ac * beta * beta / Rs;
+        }
+        // Surface finish: smooth-metal Rs is what solveConductorLoss assumed.
         const Zs = this._wgWallZs(f);
         // Re(Zs) carries the loss and Im(Zs) the internal inductance; solveConductorLoss
         // evaluated BOTH at the smooth Rs, so each is recovered by its own scaling of the
@@ -2468,7 +2481,7 @@ export class TriBackend {
         // guide is unchanged by carrying X_ac.
         const fR = Rs > 0 ? Zs.re / Rs : 1;
         const fX = Rs > 0 ? Zs.im / Rs : 1;
-        return { alpha_c_np: loss.alpha_c * fR, R_ac: loss.R_ac * fR, X_ac: loss.R_ac * fX };
+        return { alpha_c_np: loss.alpha_c * fR, R_ac: loss.R_ac * fR, X_ac: loss.R_ac * fX, lossW };
     }
 
     // Per-frequency result for the waveguide fundamental. Everything here is analytic in f
@@ -2479,7 +2492,10 @@ export class TriBackend {
     // TE10 follows exactly from V = E0*b and P = E0²ab/(4*Z_TE). Waveguide impedance is not
     // unique, the choice is a normalization, and every normalization-independent quantity
     // here (gamma, eps_eff, alpha) is unaffected by it.
-    _waveguideModeAtFreq(f) {
+    //
+    // lossW: the wall-loss factor to use in place of the wall integral (interpolating
+    // sweep), see _wgConductorLoss.
+    _waveguideModeAtFreq(f, lossW = null) {
         const s = this.solver, mesh = this.mesh, wg = this._wg;
         const kc = wg.kc;
         const omega = 2 * Math.PI * f;
@@ -2527,7 +2543,7 @@ export class TriBackend {
         const beta = Math.sqrt(-g2);
         const Z_TE = omega * MU0 / beta;          // = k0·eta0/beta, independent of er
         const Zpv = kappa * Z_TE;
-        const { alpha_c_np, R_ac, X_ac } = this._wgConductorLoss(mesh, wg, f, beta, Zpv);
+        const { alpha_c_np, R_ac, X_ac, lossW: wg_loss_w } = this._wgConductorLoss(mesh, wg, f, beta, Zpv, lossW);
         const alpha_d_np = k0 * k0 * er * tand / (2 * beta);
 
         // Exact per-unit-length equivalent circuit of the mode, normalized to Zpv:
@@ -2559,11 +2575,44 @@ export class TriBackend {
             alpha_c: NP_TO_DB * alpha_c_np, alpha_d: NP_TO_DB * alpha_d_np,
             alpha_total: NP_TO_DB * (alpha_c_np + alpha_d_np),
             L_internal, L_external,
-            kc, fc, fc2, beta, Z_TE, Zpv, belowCutoff: false,
+            kc, fc, fc2, beta, Z_TE, Zpv, belowCutoff: false, wg_loss_w,
             // There is no external TEM reference for a guide: the S-parameter paths
             // normalize each point to Zc, giving S11 = 0 and S21 = exp(-gamma*L).
             self_referenced: true,
             V: null, Ex: wg.fields.Ex, Ey: wg.fields.Ey,
+        };
+    }
+
+    // Lowest propagating frequency of the fundamental under the active material model.
+    // The causal fill permittivity moves with f, so the cutoff is a fixed point.
+    _wgCutoffFreq() {
+        const d = this.solver.dielectrics[0], kc = this._wg.kc;
+        const causal = !!this.solver.use_causal_materials;
+        const er0 = d.epsilon_r, td = d.tan_delta || 0;
+        const erAt = (f) => (!causal || Math.abs(er0 - 1) < 1e-6 || Math.abs(td) < 1e-10) ? er0
+            : djordjevic_sarkar(f, er0, td, this.opts.causalFref ?? 1e9).eps_real;
+        let fc = c0 * kc / (2 * Math.PI * Math.sqrt(er0));
+        for (let i = 0; i < 8; i++) fc = c0 * kc / (2 * Math.PI * Math.sqrt(erAt(fc)));
+        return fc;
+    }
+
+    // Frequency model of the waveguide for the interpolating sweep (ModelSweep). Above
+    // cutoff the only quantity that is not closed form is the wall-loss factor
+    // wg_loss_w: it is sampled and splined, and every output point is then evaluated
+    // in closed form around it. C (zero at cutoff) and the below-cutoff points never
+    // reach a spline.
+    wgSweepModel() {
+        return {
+            // Samples start a hair above cutoff, where the factor is already flat.
+            range: (fMin, fMax) => {
+                const fc = this._wgCutoffFreq();
+                if (!(fMax > fc)) return null;
+                return [Math.min(fMax, Math.max(fMin, fc * (1 + 1e-4))), fMax];
+            },
+            sample: (result) => ({ w: result.modes[0].wg_loss_w ?? 0 }),
+            // The factor is c1 + c2*beta^2, a straight line in f^2 for a fixed fill.
+            axis: (f) => f * f * 1e-18,
+            evaluate: (f, v) => this.solveAt(f, { skipFieldResample: true, wgLossW: v ? v.w : null }),
         };
     }
 
@@ -4475,7 +4524,7 @@ export class TriBackend {
         if (condNote) this._modeWarnings.push(condNote);
         // A waveguide never reaches _modeAtFreq, so its quasi-static fallback (which would
         // be physically meaningless below cutoff) is unreachable for this medium.
-        let modes = this._isWG ? [this._waveguideModeAtFreq(f)]
+        let modes = this._isWG ? [this._waveguideModeAtFreq(f, opts.wgLossW ?? null)]
             : this.modeNames.map(m => this._modeAtFreq(m, f));
         // Use the same loss (MQS or pertrubation) for both modes. Keeps R12
         // physical. If MQS fails for one mode, then use pertrubation for both.

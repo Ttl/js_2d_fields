@@ -152,10 +152,6 @@ class RectWaveguideSolver extends FieldSolver2D {
         this.has_potential = false;      // no static potential to plot
         this.allow_dc = false;           // a guide is a DC block; the f=0 limit is degenerate
         this.dc_block_reason = 'a waveguide does not propagate at DC';
-        // The shunt C crosses zero at cutoff, which blows up the interpolator's relative
-        // error test — and after the single eigensolve every sweep point is analytic
-        // anyway, so there is nothing to save.
-        this.allow_interp_sweep = false;
 
         // Element size, see the sizing notes below.
         const h = Math.min(this.a, this.b) / 12;
@@ -342,6 +338,14 @@ class RectWaveguideSolver extends FieldSolver2D {
         if (d < small) errors.push(`ridge_gap (${d}) is too small against the guide to mesh (need >= ${small})`);
         if (s < small) errors.push(`ridge_width (${s}) is too small against the guide to mesh (need >= ${small})`);
         if (trough < small) errors.push(`the wall beside the ridge (${trough}) is too small against the guide to mesh (need >= ${small})`);
+    }
+
+    // Frequency model for the interpolating sweep, of the solved guide. The shunt C
+    // crosses zero at cutoff, so the RLGC set is not splined: the wall-loss integral is,
+    // the one per-frequency quantity that is not closed form (TriBackend.wgSweepModel).
+    sweepModel() {
+        if (!this._triBackend) throw new Error('The waveguide must be solved before it is swept.');
+        return this._triBackend.wgSweepModel();
     }
 
     // The triangular backend builds and owns its own mesh in TriBackend, and it is the

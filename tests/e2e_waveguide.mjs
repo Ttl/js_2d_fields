@@ -1,7 +1,7 @@
 // Browser end-to-end: the rectangular waveguide media type through the real UI.
 //
 // This type touches more UI wiring than any other addition — the Solver dropdown lock, the
-// interpolating-sweep lock, the S-parameter reference swap, the plating-face hiding, the
+// S-parameter reference swap, the plating-face hiding, the
 // missing "Potential" view — and none of it is reachable from the node tests. It also
 // exercises the two behaviours that only show up in a sweep across cutoff: NaN gaps in the
 // Results traces, and below-cutoff points dropped from the S-parameters.
@@ -34,8 +34,8 @@ const ui = await page.evaluate(() => ({
 check('solver locks to full-wave', ui.backend === 'fullwave_mqs' && ui.rectDisabled === true);
 check('waveguide params replace the microstrip block',
     ui.wgVisible === 'block' && ui.msVisible === 'none');
-check('interpolating sweep is off and locked',
-    ui.interpChecked === false && ui.interpDisabled === true && ui.tolGroup === 'none');
+check('interpolating sweep stays available',
+    ui.interpChecked === true && ui.interpDisabled === false && ui.tolGroup !== 'none');
 check('S-parameter reference shows the modal label, not the box',
     ui.zRefBox === 'none' && ui.zRefModal !== 'none');
 check('per-face plating selection is hidden (one continuous wall)', ui.platingFaces === 'none');
@@ -59,6 +59,8 @@ try {
 await page.waitForTimeout(1500);
 
 const out = await page.evaluate(() => document.getElementById('console_out').textContent);
+check('the sweep is interpolated from a few exact solves',
+    /Interpolating sweep: \d+ exact solves for 17 output points/.test(out), out.match(/Interpolating sweep:.*/)?.[0]);
 check('logs the fundamental-mode-only limitation and the single-mode band',
     /fundamental mode only \(cutoff 6\.55\d GHz, single-mode up to 13\.11\d GHz\)/.test(out));
 check('warns about the below-cutoff points', /below the 6\.55\d GHz cutoff/.test(out));
@@ -168,7 +170,7 @@ check('the view frames the whole cross-section including the walls',
     }));
     check('link restores the waveguide type and stays full-wave',
         restored.type === 'rect_waveguide' && restored.backend === 'fullwave_mqs'
-        && restored.interpDisabled === true);
+        && restored.interpDisabled === false);
     check('link restores every wg_ parameter',
         parseFloat(restored.a) === 19.05 && parseFloat(restored.b) === 9.525
         && parseFloat(restored.r) === 1.5 && parseFloat(restored.er) === 2.2, JSON.stringify(restored));
