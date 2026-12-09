@@ -206,16 +206,23 @@ class ReducedPencil {
 //   nFT                    number of transverse unknowns (the split of a mode vector)
 //   cap                    modes kept per frequency, highest eps_eff first
 //   eLo                    lower end of the eps_eff window swept
+//   onStep                 progress, { anchors, basis, settled, points }: anchor solves
+//                          and basis size so far, points of the sweep with no pair open
+//   shouldStop             async, polled between the solves and the points: true ends
+//                          the sweep, which then returns { stopped: true }
 // Returns { points, anchors, unresolved, expand }: points[i] the modes at freqs[i],
 // { e, g2Re, g2Im, yRe, yIm, res, track }, highest eps_eff first. track numbers a mode
 // followed along the sweep. unresolved: a half-held pair was left when the anchors ran out.
-export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, cap, eLo = 1e-4, tol = 3e-4, maxAnchors = 40, onStep = null }) {
+export async function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, cap, eLo = 1e-4, tol = 3e-4, maxAnchors = 40, onStep = null, shouldStop = null }) {
     const N = dec.N, nf = freqs.length;
     const rp = new ReducedPencil(dec);
     const HALF = 0.3;   // residual above which a reduced pair is no mode of the full pencil
     const JUNK = 0.6;   // the same on the sampled rows, with a margin for the sampling
     const anchors = new Map();   // point -> 1 targeted, 2 full
     const MAX_PROBES = 60;
+    let stopped = false;
+    const stop = async () => stopped || (stopped = !!(shouldStop && await shouldStop()));
+    const STOPPED = { stopped: true };
     const setup = i => {
         const f = freqs[i], k2 = (2 * Math.PI * f / c0) ** 2, classEps = classEpsAt(f);
         const eHi = 1.01 * Math.max(1, ...classEps.map(e => e.re));
@@ -246,7 +253,7 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
         anchors.set(i, 2);
         anchored.set(i, modes.map(m => ({ g2Re: m.g2Re, g2Im: m.g2Im })));
         addModes(modes.filter(m => !held.some(c => same(c, m, k2))));
-        if (onStep) onStep({ anchors: anchors.size, basis: rp.n });
+        report(true);
     };
     // Targeted anchor: the full-pencil modes at the half-held pairs of freqs[i] only.
     const sharpen = (i, ev) => {
@@ -257,7 +264,7 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
             if (!halfHolds(c)) continue;
             addModes(near(fem, k2, c, rp.expand(c.yRe, c.yIm).vRe));
         }
-        if (onStep) onStep({ anchors: anchors.size, basis: rp.n });
+        report(true);
     };
     // A reduced pair is a mode of the full pencil when its residual is within the
     // tolerance and a few times its rounding error. Where that error is no longer
@@ -323,12 +330,25 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
         : Math.max(0, ...ev.filter(halfHolds).map(c => c.res));
     const evs = new Array(nf).fill(null);
     const evN = new Array(nf).fill(0);   // basis size evs[i] was evaluated on
+    // Progress, a few times a second at most unless forced.
+    let lastReport = 0;
+    const report = force => {
+        if (!onStep || (!force && Date.now() - lastReport < 250)) return;
+        lastReport = Date.now();
+        let settled = 0;
+        for (let i = 0; i < nf; i++) if (evs[i] && halfHeld(i, evs[i]) === 0) settled++;
+        onStep({ anchors: anchors.size, basis: rp.n, settled, points: nf });
+    };
     // Add anchors until no point of the set holds a half-held pair. The accepted pairs
     // of a point stay valid in a grown basis: only the open points are evaluated again.
-    const settle = set => {
+    const settle = async set => {
         let todo = set.filter(i => !evs[i]);
         for (;;) {
-            for (const i of todo) { evs[i] = evalPoint(i); evN[i] = rp.n; }
+            for (const i of todo) {
+                if (await stop()) return false;
+                evs[i] = evalPoint(i); evN[i] = rp.n;
+                report(false);
+            }
             let worst = 0, at = -1;
             const open = [];
             for (const i of set) {
@@ -337,20 +357,22 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
                 if (h > worst) { worst = h; at = i; }
             }
             if (at < 0) return true;
-            if (anchors.size >= maxAnchors) return false;
+            if (anchors.size >= maxAnchors || await stop()) return false;
             // A targeted anchor first, a full one where that left the pair half held.
             if (anchors.get(at) === 1) addAnchor(at); else sharpen(at, evs[at]);
             todo = open;
         }
     };
     addAnchor(nf - 1);
+    if (await stop()) return STOPPED;
     if (nf > 1) addAnchor(0);
     // Coarse subset first: its anchors settle most of the sweep.
     const nTrain = Math.min(nf, 16);
     const train = [...new Set(Array.from({ length: nTrain }, (_, k) => Math.round(k * (nf - 1) / Math.max(1, nTrain - 1))))];
-    settle(train);
+    await settle(train);
     const all = Array.from({ length: nf }, (_, i) => i);
-    let unresolved = !settle(all);
+    let unresolved = !(await settle(all));
+    if (stopped) return STOPPED;
     // Follow each mode along the sweep by the overlap of its reduced coordinates (the
     // basis is orthonormal and only grows, so shorter coordinates are zero-padded).
     const overlap = (a, b) => {
@@ -374,7 +396,7 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
     // only at its cutoff or at the mode cap, and each end costs one such solve.
     const tried = new Set();
     let probes = 0;
-    const follow = () => {
+    const follow = async () => {
         let grown = false;
         for (let i = 0; i < nf; i++) {
             const here = evs[i].filter(c => isMode(c, i));
@@ -387,6 +409,7 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
                 for (const m of here) {
                     const key = `${i}>${j}:${Math.round(m.e * 1e4)}`;
                     if (probes >= MAX_PROBES || tried.has(key) || there.some(q => overlap(m, q) > 0.5)) continue;
+                    if (await stop()) return false;
                     tried.add(key);
                     probes++;
                     const { k2, classEps } = setup(j), n0 = rp.n;
@@ -396,7 +419,7 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
                 }
             }
         }
-        if (grown && onStep) onStep({ anchors: anchors.size, basis: rp.n });
+        if (grown) report(true);
         return grown;
     };
     // A mode the basis barely holds shows as a pair far off, which is no reason for an
@@ -407,10 +430,12 @@ export function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, nFT, ca
             const stale = all.filter(i => evN[i] < rp.n && anchors.get(i) !== 2);
             if (!stale.length) break;
             for (const i of stale) evs[i] = null;
-            unresolved = !settle(all);
+            unresolved = !(await settle(all));
+            if (stopped) return STOPPED;
         }
-        if (unresolved || !follow()) break;
+        if (unresolved || !(await follow())) break;
     }
+    if (stopped) return STOPPED;
     const held = evs.map((ev, i) => ev.filter(c => isMode(c, i)));
     // Towards low frequency the eigensolves lose accuracy (see addAnchor) and neither
     // the basis nor an anchor brings the residual of a mode down to the tolerance,

@@ -26,7 +26,11 @@ console.log('-- waveguide dispersion against the closed form');
     // Points 0.2 % above the TE20 and the TE11/TM11 cutoffs join the uniform list.
     const freqs = [...lin(5e9, 30e9, 51), cut[1] * 1.002, cut[3] * 1.002].sort((x, y) => x - y);
     const s = new RectWaveguideSolver({ width: a, height: b, freq: 30e9 });
-    const r = await quiet(() => s.sweepModes(freqs, 12));
+    const steps = [];
+    const r = await quiet(() => s.sweepModes(freqs, 12, null, { onSweepStep: st => steps.push(st) }));
+    check('progress reports the sweep and the attenuation phase',
+        steps.some(st => st.loss == null && st.points === freqs.length && st.settled >= 0 && st.anchors >= 1)
+        && steps.some(st => st.loss === freqs.length), `${steps.length} steps`);
     let err = 0, miss = 0, extra = 0;
     freqs.forEach((f, i) => {
         const exact = cut.filter(c => c < f).map(c => 1 - (c / f) ** 2);
@@ -40,6 +44,10 @@ console.log('-- waveguide dispersion against the closed form');
     check('eps_eff within 1e-3 of the closed form', err < 1e-3, `max error ${err.toExponential(1)}`);
     check('one curve per mode', r.tracks.length === cut.filter(c => c < 30e9).length,
         `${r.tracks.length} curves, ${cut.filter(c => c < 30e9).length} modes below 30 GHz`);
+    // Curves are numbered as their modes appear along the sweep, highest eps_eff first.
+    const start = r.tracks.map(t => t.eps.findIndex(e => e != null));
+    check('curves in the order their modes appear', start.every((a, k) => k === 0 || a > start[k - 1]
+        || (a === start[k - 1] && r.tracks[k].eps[a] <= r.tracks[k - 1].eps[a])), start.join(' '));
     check('a fraction of the points solved in full', r.anchors.length <= 12 && r.warnings.every(w => w.type !== 'sweep-unresolved'),
         `${r.anchors.length} full solves for ${freqs.length} points`);
     // The listed modes of a frequency belong to the curves and have fields.
@@ -50,6 +58,24 @@ console.log('-- waveguide dispersion against the closed form');
         ins.modes.length === r.tracks.filter(t => t.eps[i] != null).length
         && ins.modes.every(m => Math.abs(r.tracks[m.track].eps[i] - m.eps_eff) < 1e-12) && !!(g && g.mesh),
         `${ins.modes.length} modes`);
+}
+
+// A stop request ends the sweep between its solves, and during the mesh refinement
+// before it: no curves, nothing held to inspect.
+console.log('-- stopping a sweep');
+{
+    const freqs = lin(5e9, 30e9, 51);
+    const mkWg = () => new RectWaveguideSolver({ width: a, height: b, freq: 30e9 });
+    // Stop once the sweep itself is under way: the refinement polls first.
+    let s = mkWg(), polls = 0, sweeping = false;
+    let r = await quiet(() => s.sweepModes(freqs, 12, null, { onSweepStep: () => { sweeping = true; }, shouldStop: () => { polls++; return sweeping; } }));
+    check('a sweep stopped between its solves returns no curves', r.stopped === true && r.tracks.length === 0 && polls > 0, `${polls} polls`);
+    check('a stopped sweep holds nothing to inspect', !!s.inspectModeSweep(0).error);
+    s = mkWg();
+    r = await quiet(() => s.sweepModes(freqs, 12, null, { shouldStop: () => true }));
+    check('a sweep stopped during the refinement returns no curves', r.stopped === true && r.tracks.length === 0);
+    r = await quiet(() => s.solveModes(20e9, 6, null, { shouldStop: () => true }));
+    check('a stopped single-frequency solve returns no modes', r.stopped === true && r.modes.length === 0);
 }
 
 // Sweep against the full search at single frequencies on the mesh of the sweep.

@@ -96,7 +96,7 @@ await page.evaluate(() => {
 });
 await page.evaluate(() => window.__probeStart());
 await page.click('#btn-solve-modes');
-await page.waitForFunction(() => !document.getElementById('btn-solve-modes').disabled,
+await page.waitForFunction(() => document.getElementById('btn-solve-modes').textContent === 'Solve Modes',
     null, { timeout: 300000 });
 const modesProbe = await page.evaluate(() => window.__probeStop());
 const modesGap = modesProbe.maxGap;

@@ -15,7 +15,8 @@
 // main to worker:
 //   { id, type: 'simulate'  , params, frequencies, opts }
 //   { id, type: 'modes'     , params, freq, nev, refineOpts }
-//   { id, type: 'modeSweep' , params, freqs, nev, refineOpts }
+//   { id, type: 'modeSweep' , params, freqs, nev, refineOpts }   (both stoppable: the
+//                                                 result then has stopped: true)
 //   { id, type: 'modeSweepInspect', i }      (after a 'modeSweep' job, same worker)
 //   { id, type: 'modeField' , idx }          (after a 'modes' or 'modeSweepInspect' job, same worker)
 //   { id, type: 'paramSweep', points, freqHz, opts }
@@ -393,7 +394,7 @@ async function jobModes({ params, freq, nev, refineOpts }) {
         progress(0, line);
         log(`Modes pass ${pp.iteration}: param error=` +
             `${(isFinite(pp.param_error) ? pp.param_error : 1).toExponential(3)}, Tris=${pp.n_tris || 0}`);
-    }, refineOpts);
+    }, { ...refineOpts, shouldStop });
     // The per-mode field grids are fetched lazily (jobModeField): with up to 30 modes,
     // eagerly resampling and shipping every one of them would cost far more than the
     // handful the user actually clicks on.
@@ -537,7 +538,13 @@ async function jobModeSweep({ params, freqs, nev, refineOpts }) {
             `${pp.n_tris || 0} triangles…`);
         log(`Modes pass ${pp.iteration}: param error=` +
             `${(isFinite(pp.param_error) ? pp.param_error : 1).toExponential(3)}, Tris=${pp.n_tris || 0}`);
-    }, { ...refineOpts, onSweepStep: st => progress(0, `Sweeping: ${st.anchors} full solves…`) });
+    }, { ...refineOpts, shouldStop, onSweepStep: st => {
+        // A half domain is swept once per symmetry-plane parity.
+        const of = st.parity ? ` (${st.parity} modes, ${st.parity === 'even' ? 1 : 2} of 2)` : '';
+        progress(0, st.loss != null
+            ? `Mode attenuation${of}: ${st.loss}/${st.points} points…`
+            : `Sweeping${of}: ${st.anchors} full solve${st.anchors === 1 ? '' : 's'}, ${st.settled}/${st.points} points settled…`);
+    } });
     return { result };
 }
 

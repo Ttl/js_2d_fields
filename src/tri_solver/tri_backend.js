@@ -4663,7 +4663,8 @@ export class TriBackend {
         const betaOf = m => Math.sqrt(Math.max(0, -m.g2Re));
         list.forEach((a, i) => list.forEach((b, j) => {
             if (j <= i || a.parity !== b.parity || !(a.alpha_c > 0) || !(b.alpha_c > 0)) return;
-            if (Math.abs(betaOf(a) - betaOf(b)) < 3 * Math.max(a.alpha_c, b.alpha_c) / NP_TO_DB) mixed.push(`${i} and ${j}`);
+            // Named by their curves in a sweep, as the list numbers them there.
+            if (Math.abs(betaOf(a) - betaOf(b)) < 3 * Math.max(a.alpha_c, b.alpha_c) / NP_TO_DB) mixed.push(`${a.track ?? i} and ${b.track ?? j}`);
         }));
         // The listed modes are those of the cross-section as drawn. Grounds that no
         // conductor or PEC wall connects float against each other here, unlike in the
@@ -4889,9 +4890,27 @@ export class TriBackend {
     // Returns { freqs, tracks: [{ parity, status, eps: [eps_eff | null per freq] }],
     // anchors: [f], basis, N, nTris, symmetry, warnings }. A track is one mode followed
     // along the sweep, its status that of the mode at the highest frequency it reaches.
+    // The tracks are in the order the modes appear along the sweep, highest eps_eff first
+    // among those of one frequency.
     // The sweep is held for inspectSweep().
-    sweepModes(freqs, nev = 6, onStep = null) {
+    // onStep: progress, { parity, anchors, basis, settled, points } while a pencil is
+    // swept (see sweepPencil), { parity, loss, points } while the attenuation of its
+    // modes is evaluated (loss: points done).
+    // shouldStop: polled along the sweep, with a turn of the event loop a few times a
+    // second so that a stop message can arrive. A stopped sweep returns
+    // { freqs, tracks: [], anchors: [], stopped: true } and holds nothing.
+    async sweepModes(freqs, nev = 6, onStep = null, shouldStop = null) {
         if (!this.mesh) throw new Error('TriBackend: buildMesh() must be awaited before solving (mesh not built).');
+        this._sweep = null;
+        const stoppedResult = { freqs, tracks: [], anchors: [], stopped: true };
+        let lastTurn = performance.now();
+        const poll = shouldStop ? async () => {
+            if (performance.now() - lastTurn >= 100) {
+                await new Promise(r => setTimeout(r, 0));
+                lastTurn = performance.now();
+            }
+            return shouldStop();
+        } : null;
         const mesh = this.mesh, cr = this.condRect, nf = freqs.length;
         const causal = !!this.solver.use_causal_materials;
         const fTop = freqs[nf - 1];
@@ -4933,8 +4952,9 @@ export class TriBackend {
                         out.push({ vRe: r.evecsRe.slice(k * dec.N, (k + 1) * dec.N), vIm: r.evecsIm.slice(k * dec.N, (k + 1) * dec.N) });
                     return out;
                 };
-                const sw = sweepPencil(this.ctx, dec, freqs, { classEpsAt, anchor, near, nFT: su.fm.nFreeTransverse, cap: nev, eLo,
-                    onStep: onStep ? st => onStep({ ...st, parity: su.parity }) : null });
+                const sw = await sweepPencil(this.ctx, dec, freqs, { classEpsAt, anchor, near, nFT: su.fm.nFreeTransverse, cap: nev, eLo,
+                    onStep: onStep ? st => onStep({ ...st, parity: su.parity }) : null, shouldStop: poll });
+                if (sw.stopped) return stoppedResult;
                 pencils.push({ ...su, N: dec.N, sw, dec, classEpsAt, clsTri: classTriangles(dec) });
             }
         } catch (e) { return { freqs, tracks: [], anchors: [], error: String(e && e.message || e) }; }
@@ -4959,8 +4979,15 @@ export class TriBackend {
             P.trackBase = tracks.length;
             for (let t = 0; t < P.sw.nTracks; t++) tracks.push({ parity: P.parity, status: 'propagating', eps: new Array(nf).fill(null),
                 alpha_c: new Array(nf).fill(null), alpha_d: new Array(nf).fill(null), last: -1 });
-            P.sw.points.forEach((pt, i) => {
-                if (!pt.length) return;
+            let lastStep = 0;
+            for (let i = 0; i < nf; i++) {
+                const pt = P.sw.points[i];
+                if (poll && await poll()) { this._sweep = null; return stoppedResult; }
+                if (onStep && (i === nf - 1 || Date.now() - lastStep >= 250)) {
+                    lastStep = Date.now();
+                    onStep({ parity: P.parity, loss: i + 1, points: nf });
+                }
+                if (!pt.length) continue;
                 const f = freqs[i], k2 = (2 * Math.PI * f / c0) ** 2;
                 const classEps = P.classEps = P.classEpsAt(f);
                 const lossMap = causal && f !== fTop ? this._materialMapsAt(f, true).lossMap : mesh.lossMap;
@@ -4974,14 +5001,18 @@ export class TriBackend {
                     if (L.alpha_c != null) tr.alpha_c[i] = NP_TO_DB * L.alpha_c;
                     if (L.alpha_d != null) tr.alpha_d[i] = NP_TO_DB * L.alpha_d;
                 });
-            });
+            }
         }
         // Curves the cap left without a point are dropped: trackMap takes the index of
         // a pencil's track (trackBase + track) to that of its curve.
         const allTracks = tracks;
         const trackMap = this._sweep.trackMap = new Array(allTracks.length).fill(-1);
-        tracks = [];
-        allTracks.forEach((t, k) => { if (t.last >= 0) { trackMap[k] = tracks.length; tracks.push(t); } });
+        const first = t => t.eps.findIndex(e => e != null);
+        const order = allTracks.map((t, k) => k).filter(k => allTracks[k].last >= 0)
+            .sort((a, b) => first(allTracks[a]) - first(allTracks[b])
+                || allTracks[b].eps[first(allTracks[b])] - allTracks[a].eps[first(allTracks[a])] || a - b);
+        order.forEach((k, n) => { trackMap[k] = n; });
+        tracks = order.map(k => allTracks[k]);
         for (const i of [...new Set(tracks.map(t => t.last))].filter(i => i >= 0)) {
             const r = this.inspectSweep(i);
             for (const m of r.modes || []) {

@@ -87,7 +87,7 @@ await page.evaluate(() => {
     document.getElementById('btn-solve-modes').click();
 });
 try {
-    await page.waitForFunction(() => !document.getElementById('btn-solve-modes').disabled
+    await page.waitForFunction(() => document.getElementById('btn-solve-modes').textContent === 'Solve Modes'
         && (document.getElementById('modes-sweep-plot').data || []).length > 0, null, { timeout: 180000 });
     await page.waitForTimeout(1500);
     const before = await page.evaluate(() => ({
@@ -100,7 +100,7 @@ try {
         const sel = document.getElementById('modes-sweep-quantity');
         const plot = q => { sel.value = q; sel.dispatchEvent(new Event('change')); return document.getElementById('modes-sweep-plot').data.some(t => t.y.some(v => v > 0)); };
         const out = { total: plot('alpha_total'), cond: plot('alpha_c'), diel: plot('alpha_d'),
-            cells: [6, 7].map(n => document.querySelector(`#modes-list tr.selected td:nth-child(${n})`)?.textContent) };
+            cells: [5, 6].map(n => document.querySelector(`#modes-list tr.selected td:nth-child(${n})`)?.textContent) };
         plot('eps');
         return out;
     });
@@ -151,5 +151,42 @@ try {
 } catch (e) { console.log('sweep failed:', e.message); }
 console.log('mode sweep plots and lists a clicked frequency:', sweepOk);
 
+// Show at reads the frequency of the listed point: an entry between two points snaps
+// to the nearest, one that is no frequency goes back to the listed one.
+const snap = await page.evaluate(() => {
+    const el = document.getElementById('modes-freq');
+    const enter = v => { el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value; };
+    return [enter('10.9 GHz'), enter('abc')];
+});
+const snapOk = snap.every(v => v === '10 GHz');
+console.log('show at snaps to the listed point:', snapOk, JSON.stringify(snap));
+
+// Stop: the button reads Stop during a solve and ends a sweep under way, which then
+// leaves no result.
+let stopOk = false;
+await page.evaluate(() => {
+    document.getElementById('modes-sweep-start').value = '1 GHz';
+    document.getElementById('modes-sweep-stop').value = '250 GHz';
+    document.getElementById('modes-sweep-points').value = '201';
+    document.getElementById('modes-nev').value = '12';
+    document.getElementById('btn-solve-modes').click();
+});
+try {
+    await page.waitForFunction(() => document.getElementById('btn-solve-modes').textContent === 'Stop'
+        && /^Sweeping.*full solves, \d+\/201 points settled/.test(document.getElementById('modes-status').textContent), null, { timeout: 180000 });
+    const during = await page.evaluate(() => document.getElementById('modes-status').textContent);
+    await page.click('#btn-solve-modes');
+    await page.waitForFunction(() => document.getElementById('modes-status').textContent === 'Stopped.', null, { timeout: 30000 });
+    const st = await page.evaluate(() => ({
+        button: document.getElementById('btn-solve-modes').textContent,
+        enabled: !document.getElementById('btn-solve-modes').disabled,
+        rows: document.querySelectorAll('#modes-list tr[data-idx]').length,
+        plot: document.getElementById('modes-sweep-plot').style.display,
+    }));
+    console.log('stop:', during, '->', JSON.stringify(st));
+    stopOk = st.button === 'Solve Modes' && st.enabled && st.rows === 0 && st.plot === 'none';
+} catch (e) { console.log('stop failed:', e.message); }
+console.log('a running sweep stops:', stopOk);
+
 printErrors(errors);
-await finish(browser, ok && nRows > 0 && hasPlot >= 1 && nSelected === 1 && (nRows <= 1 || clickOk) && cacheOk && sweepOk && errors.length === 0);
+await finish(browser, ok && nRows > 0 && hasPlot >= 1 && nSelected === 1 && (nRows <= 1 || clickOk) && cacheOk && sweepOk && snapOk && stopOk && errors.length === 0);

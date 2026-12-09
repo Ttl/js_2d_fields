@@ -78,7 +78,7 @@ const TIERS = {
         { file: 'tests/test_modes_symmetry.js', cost: 90 },
         { file: 'tests/test_modes_lateral.js', cost: 45 },
         { file: 'tests/test_modes_cutoff.js', cost: 40 },
-        { file: 'tests/test_modes_sweep.js', cost: 50 },
+        { file: 'tests/test_modes_sweep.js', cost: 75 },
         { file: 'tests/test_modes_loss.js', cost: 25 },
         { file: 'tests/test_z0_definition.js', cost: 40 },
         { file: 'tests/test_plating_perside.mjs', cost: 138 },

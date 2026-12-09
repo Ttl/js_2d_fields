@@ -3499,6 +3499,8 @@ export class FieldSolver2D {
     // refineOpts carries the sidebar adaptive-mesh controls (maxRefineIters, refineTol,
     // maxNodes) into buildMesh, plus the Modes tab's wavelengthDensity (cells per
     // wavelength of the bulk cap, TriBackend._wavelengthCap) and shrinkDomain.
+    // refineOpts.shouldStop, polled between the refinement passes: a stopped solve
+    // returns { modes: [], stopped: true }.
     async solveModes(freq, nev = 4, onProgress = null, refineOpts = {}) {
         // Optional shrink of an auto-sized open domain to the field region: the modes
         // solve wavelength-resolves the whole meshed box, and the padded far field of an
@@ -3512,6 +3514,8 @@ export class FieldSolver2D {
             let r, tri;
             try { ({ r, tri } = await this._solveModesOn(domainBox, freq, nev, onProgress, refineOpts)); }
             catch (e) { if (result) return result; throw e; }   // wider box over the mesh budget
+            // Stopped while solving a wider box: the list of the narrower one stands.
+            if (r.stopped && result) return result;
             // The plotted modes are those of the returned list.
             if (!r.error || !result) { result = r; this._modesBackend = tri; }
             const widest = !domainBox || !(domainBox.x_max - domainBox.x_min < this.domain_width * (1 - 1e-9));
@@ -3547,14 +3551,19 @@ export class FieldSolver2D {
             gmshOptions: { 'Mesh.Algorithm': 1 }, ...meshOpts, domainBox };
         const tri = new TriBackend(ctx, this, opts);
         await tri.buildMesh(onProgress, shouldStop);   // adaptive refinement passes, emitted via onProgress
-        return { r: sweepFreqs ? tri.sweepModes(sweepFreqs, nev, onSweepStep) : tri.solveModes(freq, nev), tri };
+        // Stopped during the refinement: no solve on the mesh it was left with.
+        if (shouldStop && shouldStop()) {
+            return { r: sweepFreqs ? { freqs: sweepFreqs, tracks: [], anchors: [], stopped: true } : { modes: [], nconv: 0, stopped: true }, tri };
+        }
+        return { r: sweepFreqs ? await tri.sweepModes(sweepFreqs, nev, onSweepStep, shouldStop) : tri.solveModes(freq, nev), tri };
     }
 
     // ---- Mode sweep -----------------------------------------------------------
     // Propagating modes over freqs (see TriBackend.sweepModes), on one mesh sized and
     // refined for the highest frequency. A shrunken open domain is sized for the
     // lowest, where the fields reach farthest. refineOpts as for solveModes, plus
-    // onSweepStep, called after each anchor solve with { anchors, basis, parity }.
+    // onSweepStep, the progress of the sweep (see TriBackend.sweepModes). With
+    // refineOpts.shouldStop a stopped sweep returns { stopped: true } and no curves.
     async sweepModes(freqs, nev = 6, onProgress = null, refineOpts = {}) {
         const fs = [...freqs].sort((a, b) => a - b);
         const domainBox = refineOpts.shrinkDomain ? this._modes_domain_box(fs[0], 1) : null;

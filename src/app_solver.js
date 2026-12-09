@@ -58,6 +58,7 @@ let modesSolver = null;          // INDEPENDENT solver for the Modes tab — bui
 let lastModesGeometry = null;    // geometry hash at the last modes solve (staleness notice)
 let lastModesFrequency = null;   // frequency of the modes listed
 let lastModesRange = null;       // modesRangeKey() of the last modes solve (staleness notice)
+let modesJobId = null;           // worker job of the running modes solve, which Stop ends
 
 // Full parameter config table. Each entry drives input writing + axis labeling.
 // fixedUnit: cosmetic axis label for plain-number inputs (sigma). Absent = derive from geometry input.
@@ -1335,7 +1336,15 @@ function switchTab(tabName) {
 // triangular full-wave backend (independent of the sidebar Solver dropdown).
 
 async function runModesSolve() {
-    if (isSolvingModes) return;
+    // The button reads Stop while a solve runs.
+    if (isSolvingModes) {
+        if (modesJobId !== null && _worker) {
+            _worker.postMessage({ type: 'stop', job: modesJobId });
+            document.getElementById('btn-solve-modes').disabled = true;
+            heartbeatPhase('Stopping…');
+        }
+        return;
+    }
     if (isSimulating || isSweeping || eyeBusy()) { setModesStatus('Cannot solve modes while a simulation is running.'); return; }
     flushCustomGeometryEdits();
 
@@ -1371,7 +1380,8 @@ async function runModesSolve() {
 
     const btn = document.getElementById('btn-solve-modes');
     isSolvingModes = true;
-    btn.disabled = true;
+    btn.textContent = 'Stop';
+    btn.classList.add('stop-mode');
     modesResult = null; modesSelectedIdx = -1;
     setModesStatus('Meshing…');
     heartbeatStart(document.getElementById('modes-status'));
@@ -1410,8 +1420,11 @@ async function runModesSolve() {
         modesSweep = null;
         let result;
         if (sweepFreqs) {
-            const { result: sw } = await workerJob('modeSweep', { params: p, freqs: sweepFreqs, nev, refineOpts }, onProgress);
-            if (sw.error) result = { modes: [], error: sw.error };
+            const job = workerJob('modeSweep', { params: p, freqs: sweepFreqs, nev, refineOpts }, onProgress);
+            modesJobId = _workerJobId;
+            const { result: sw } = await job;
+            if (sw.stopped) result = { modes: [], stopped: true };
+            else if (sw.error) result = { modes: [], error: sw.error };
             else {
                 modesSweep = sw;
                 modesSweepIdx = nearestSweepIndex(freq);
@@ -1425,9 +1438,23 @@ async function runModesSolve() {
                 logModesRefine(sw.refine, p.max_nodes, sw.freqs[sw.freqs.length - 1]);
             }
         } else {
-            ({ result } = await workerJob('modes', { params: p, freq, nev, refineOpts }, onProgress));
+            const job = workerJob('modes', { params: p, freq, nev, refineOpts }, onProgress);
+            modesJobId = _workerJobId;
+            ({ result } = await job);
         }
+        modesJobId = null;
         heartbeatStop();
+        if (result.stopped) {
+            // Nothing is solved: the tab is back to the geometry preview.
+            renderModesSweepPlot();
+            renderModesTable();
+            showModesWarnings([]);
+            updateModesNotice();
+            plotModesGeometry();
+            setModesStatus('Stopped.');
+            log('Modes solve stopped by user.');
+            return;
+        }
         modesResult = result;
         renderModesSweepPlot();
         // Record what the displayed modes were solved at, so the staleness notice can flag
@@ -1465,6 +1492,9 @@ async function runModesSolve() {
     } finally {
         heartbeatStop();
         isSolvingModes = false;
+        modesJobId = null;
+        btn.textContent = 'Solve Modes';
+        btn.classList.remove('stop-mode');
         btn.disabled = false;
     }
 }
@@ -1654,6 +1684,10 @@ function updateModesNotice() {
     notice.style.display = 'block';
 }
 
+// Number a mode is shown with: that of its curve in a sweep, where the list, the plot
+// and the CSV then agree, its place in the list otherwise.
+const modeNumber = (m, i) => modesSweep && m.track != null ? m.track : i;
+
 // Attenuation in dB/m for the mode list.
 function fmtAlpha(a) {
     return a == null || !Number.isFinite(a) ? '–' : a === 0 ? '0' : Number(a.toPrecision(3)).toString();
@@ -1671,7 +1705,8 @@ function renderModesTable() {
     const STATUS_LABEL = { propagating: 'PROP', continuum: 'contin.', near_cutoff: 'evan?', evanescent: 'evan', spurious: 'spurious', nullspace: 'null' };
     // Symmetry-plane wall of a half-domain solve: magnetic (even) or electric (odd).
     const hasParity = modesResult.modes.some(m => m.parity);
-    let html = '<table><thead><tr><th>#</th><th>status</th><th>&epsilon;<sub>eff</sub></th>'
+    let html = '<table><thead><tr>'
+        + (modesSweep ? '<th title="Number of the curve of the mode in the sweep plot">#</th>' : '<th>#</th>') + '<th>status</th><th>&epsilon;<sub>eff</sub></th>'
         + '<th>overlap</th>'
         + '<th title="Conductor attenuation in dB/m: surface-impedance loss of the mode on the conductor faces and the grounded walls">&alpha;<sub>c</sub></th>'
         + '<th title="Dielectric attenuation in dB/m">&alpha;<sub>d</sub></th>'
@@ -1683,7 +1718,7 @@ function renderModesTable() {
         // "#" = position in the energy-sorted list (sequential), matching the plot title;
         // the raw eigensolve index (m.idx) is not meaningful to the user.
         html += `<tr class="${m.status}" data-idx="${i}">` +
-            `<td>${i}</td><td class="status">${STATUS_LABEL[m.status] || m.status}${star}</td>` +
+            `<td>${modeNumber(m, i)}</td><td class="status">${STATUS_LABEL[m.status] || m.status}${star}</td>` +
             `<td>${eeff}</td><td>${m.overlap.toFixed(3)}</td>` +
             `<td>${fmtAlpha(m.alpha_c)}</td><td>${fmtAlpha(m.alpha_d)}</td>` +
             (hasParity ? `<td>${m.parity || ''}</td>` : '') + '</tr>';
@@ -1777,7 +1812,7 @@ function plotModesField(grid, mode, idx, resetView = false) {
 
     const eeff = mode.eps_eff != null ? `, ε_eff=${mode.eps_eff.toFixed(3)}` : '';
     const STATUS_LABEL = { propagating: 'propagating', continuum: 'continuum', near_cutoff: 'near cutoff (evan?)', evanescent: 'evanescent', spurious: 'spurious', nullspace: 'null-space' };
-    const title = `Mode ${idx} transverse |E| (${STATUS_LABEL[mode.status] || mode.status}${eeff})`;
+    const title = `Mode ${modeNumber(mode, idx)} transverse |E| (${STATUS_LABEL[mode.status] || mode.status}${eeff})`;
     // A mode's eigenvector has an arbitrary scale, so absolute |E| is meaningless — show
     // the field normalized to its own maximum (0–1). This also keeps the colorbar tick
     // labels a constant width across modes, so switching modes never resizes the plot
@@ -2937,11 +2972,14 @@ function bindEvents() {
     const modesFreqEl = document.getElementById('modes-freq');
     if (modesFreqEl) {
         modesFreqEl.addEventListener('change', () => {
-            // Within a sweep the frequency picks the listed point.
-            if (modesSweep) {
-                const i = nearestSweepIndex(getInputValue('modes-freq'));
-                if (i !== modesSweepIdx) inspectModesSweep(i);
-            }
+            // Within a sweep the frequency picks the listed point, and the input
+            // reads the frequency of the point that is listed.
+            if (!modesSweep) return;
+            const f = getInputValue('modes-freq');
+            const ok = isFinite(f) && f > 0 && !isSolvingModes && getGeometryHash() === lastModesGeometry;
+            const i = ok ? nearestSweepIndex(f) : modesSweepIdx;
+            if (i !== modesSweepIdx) inspectModesSweep(i);
+            else setModesFreq(modesSweep.freqs[modesSweepIdx]);
         });
     }
     document.getElementById('modes-sweep-quantity')?.addEventListener('change', renderModesSweepPlot);
