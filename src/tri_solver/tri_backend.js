@@ -1826,7 +1826,9 @@ export class TriBackend {
         // Require the convergence test to hold for this many CONSECUTIVE passes before
         // stopping (matches the FDM backend's min_converged_passes / UI "Min Converged
         // Passes"): guards against a premature stop on a single lucky pass.
-        const minConvergedPasses = Math.max(1, this.opts.minConvergedPasses ?? 1);
+        // A medium may ask for more (ridged waveguide: no certificate, and the ridge
+        // corners converge slowly enough for one pass to meet the tolerance by chance).
+        const minConvergedPasses = Math.max(1, this.opts.minConvergedPasses ?? 1, s.tri_min_converged_passes ?? 1);
         let convergedCount = 0;
         const refModes = this.modeNames;
         const fRef = Math.max(s.freq || 1e9, 1e9);               // full-wave eval frequency
@@ -2359,9 +2361,9 @@ export class TriBackend {
         // Sanity gate against the closed form. Outside it the mesh, the boundary conditions
         // or the pick went wrong, and the analytic kc is the honest fallback, unlike the
         // quasi-static eps the quasi-TEM path falls back to, which is meaningless here.
-        // Rounded corners have no closed form (kc_analytic is an estimate there), so the
+        // Rounded corners and ridges have no closed form (kc_analytic is an estimate), so the
         // solved kc stands and Zpv/Z_TE comes from the field.
-        const rounded = s.corner_radius > 0;
+        const rounded = !!s.wall_shaped;
         const gated = !rounded && Math.abs(wg.kc / s.kc_analytic - 1) > 0.02;
         const kc = gated ? s.kc_analytic : wg.kc;
         const kappa = rounded ? wgKappaFromField(mesh, fm, wg.vRe, wg.vIm, s) : wgGeom(s).kappa;
@@ -2370,7 +2372,9 @@ export class TriBackend {
         this._plotRects = [];   // no conductors to clamp the resampler's E baseline against
         const fields = resampleModeField(mesh, fm, wg.vRe, wg.vIm, this.domain,
             { resolution: this.opts.resolution, grid: this._staticGrid });
-        this._wg = { fm, abc, seed, kc, kcRaw: wg.kc, gated, kappa,
+        // Without a closed form the second cutoff is solved as well.
+        const kc2 = rounded ? this._wgSecondCutoff(mesh, fm, abc, kc) : null;
+        this._wg = { fm, abc, seed, kc, kc2, kcRaw: wg.kc, gated, kappa,
             vRe: wg.vRe, vIm: wg.vIm, g2Re: wg.g2Re, g2Im: wg.g2Im,
             fields, projCache: {}, lossMask: buildLossEdges(mesh, fm, this.condRect) };
         // solveModes and solveAt's plotting writeback both index _static by mode name;
@@ -2378,6 +2382,27 @@ export class TriBackend {
         // is never differential), and `fields` is the SAME object as _wg.fields.
         this._static = { single: { fm, abc, kC: 2, phiEps: null, C0: null, W_loss: null,
             eps_eff_static: null, Z_static: null, fields } };
+    }
+
+    // Cutoff wavenumber of the second mode of the guide, null when the search fails.
+    // The two modes of highest eps_eff are sliced out at a frequency above the estimated
+    // second cutoff, raised until two propagate. A degenerate pair gives kc itself.
+    _wgSecondCutoff(mesh, fm, abc, kc) {
+        const er = maxEpsRe(mesh.epsMap);
+        try {
+            const dec = assembleTriFEMDecomposed(mesh, fm, mesh.epsMap, abc, this.condRect);
+            let kTop = 1.3 * Math.max(this.solver.kc2_analytic, kc);
+            for (let i = 0; i < 4; i++, kTop *= 1.4) {
+                // k^2 er = kTop^2: a mode of cutoff kc has eps_eff = er (1 - (kc/kTop)^2).
+                const k2 = kTop * kTop / er;
+                const fem = femFromDecomposition(dec, k2);
+                if (!fem || eigenSolveBytes(fem.N, fem) > MAX_SOLVE_BYTES) return null;
+                const e1 = er * (1 - (kc / kTop) ** 2);
+                const sl = sliceModes(this.ctx, fem, k2, 1e-3 * er, 1.01 * er, e1 * (1 + 1e-3), 2);
+                if (sl.modes.length >= 2) return Math.sqrt(Math.max(er - sl.modes[1].e, 0) * k2);
+            }
+        } catch { /* the estimate stands */ }
+        return null;
     }
 
     // H of the waveguide mode projected at f and propagation constant beta, and the
@@ -2428,9 +2453,9 @@ export class TriBackend {
                 'conductor loss is zero.' });
             return { alpha_c_np: 0, R_ac: 0, X_ac: 0 };
         }
-        // No rects are passed: the wall ring of a rounded guide is a ground with no DC
-        // term, and it has no sharp corner for the corner model to correct.
-        const loss = solveConductorLoss([], f, sigma, mesh, wg.fm,
+        // The wall ring is a ground with no DC term and is not passed. Its only corners
+        // with a field singularity are sharp ridge tips, which the solver lists.
+        const loss = solveConductorLoss(s.wall_corner_rects || [], f, sigma, mesh, wg.fm,
             wg.vRe, wg.vIm, -beta * beta, 0, P, Zpv, mesh.epsMap, wg.lossMask,
             projH, this.ctx.wasmSolver);
         // Surface finish: smooth-metal Rs is what solveConductorLoss assumed.
@@ -2464,7 +2489,7 @@ export class TriBackend {
         const tand = wgFillTand(mesh);
         const kappa = wg.kappa;
         const fc = c0 * kc / (2 * Math.PI * Math.sqrt(er));
-        const fc2 = s.fc2;
+        const fc2 = wg.kc2 ? c0 * wg.kc2 / (2 * Math.PI * Math.sqrt(er)) : s.fc2;
         const warn = (type, message) => this._warnOnce({ type, mode: 'single', freq: f, message });
         if (wg.gated) {
             warn('wg-kc-gate',
@@ -2493,7 +2518,7 @@ export class TriBackend {
                 Zc: new Complex(NaN, NaN),
                 alpha_c: NaN, alpha_d: NaN, alpha_total: NP_TO_DB * Math.sqrt(g2),
                 L_internal: NaN, L_external: NaN,
-                kc, fc, beta: 0, Z_TE: NaN, Zpv: NaN, belowCutoff: true,
+                kc, fc, fc2, beta: 0, Z_TE: NaN, Zpv: NaN, belowCutoff: true,
                 self_referenced: true,
                 V: null, Ex: wg.fields.Ex, Ey: wg.fields.Ey,
             };
@@ -2534,7 +2559,7 @@ export class TriBackend {
             alpha_c: NP_TO_DB * alpha_c_np, alpha_d: NP_TO_DB * alpha_d_np,
             alpha_total: NP_TO_DB * (alpha_c_np + alpha_d_np),
             L_internal, L_external,
-            kc, fc, beta, Z_TE, Zpv, belowCutoff: false,
+            kc, fc, fc2, beta, Z_TE, Zpv, belowCutoff: false,
             // There is no external TEM reference for a guide: the S-parameter paths
             // normalize each point to Zc, giving S11 = 0 and S21 = exp(-gamma*L).
             self_referenced: true,

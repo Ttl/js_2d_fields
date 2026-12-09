@@ -47,6 +47,14 @@ const C0 = CONSTANTS.C;
  * wall thickness larger on every side, and none of the forms above is exact: the cutoff
  * and Zpv/Z_TE come from the field solve (TriBackend._prepareWaveguide), while
  * kc_analytic, fc and fc2 hold perturbation estimates.
+ *
+ * Ridges (ridge_top, ridge_bottom) are metal bars of width ridge_width centred on the
+ * top and bottom walls that leave ridge_gap between them, or between the one ridge and
+ * the opposite wall. ridge_tip_radius rounds the two corners at the free end of a ridge,
+ * ridge_base_radius the two where it meets the wall. The wall is then the same ground
+ * ring with the ridged outline as its hole (see ridgedPoly), the cutoff and Zpv/Z_TE
+ * come from the field solve with V taken across the gap, and kc_analytic, fc and fc2
+ * are transverse-resonance estimates (see ridgeCutoffs).
  */
 class RectWaveguideSolver extends FieldSolver2D {
     constructor(options) {
@@ -59,6 +67,16 @@ class RectWaveguideSolver extends FieldSolver2D {
         this.a = options.width;
         this.b = options.height;
         this.corner_radius = Math.min(options.corner_radius ?? 0, options.width / 2, options.height / 2);
+        // Ridges: none, one (single ridge) or both (double ridge), of equal height.
+        const nRidges = (options.ridge_top ? 1 : 0) + (options.ridge_bottom ? 1 : 0);
+        this.ridge = nRidges ? {
+            top: !!options.ridge_top, bottom: !!options.ridge_bottom,
+            width: options.ridge_width, gap: options.ridge_gap,
+            height: (this.b - options.ridge_gap) / nRidges,
+            tip_radius: options.ridge_tip_radius ?? 0, base_radius: options.ridge_base_radius ?? 0,
+        } : null;
+        // The wall is a meshed ground ring and no closed form applies.
+        this.wall_shaped = this.corner_radius > 0 || !!this.ridge;
 
         this.epsilon_r = options.epsilon_r ?? 1.0;
         this.tan_delta = options.tan_delta ?? 0;
@@ -117,6 +135,11 @@ class RectWaveguideSolver extends FieldSolver2D {
         // still reports only the fundamental.
         const S = Math.min(this.a, this.b);
         this.kc2_analytic = Math.min(2 * Math.PI / L * rise(L / 2), Math.PI / S * rise(S));
+        if (this.ridge) {
+            [this.kc_analytic, this.kc2_analytic] = ridgeCutoffs(this.a, this.b, this.ridge.width,
+                this.ridge.gap, nRidges);
+            this.fc = C0 * this.kc_analytic / (2 * Math.PI * Math.sqrt(this.epsilon_r));
+        }
         this.fc2 = C0 * this.kc2_analytic / (2 * Math.PI * Math.sqrt(this.epsilon_r));
 
         // --- Backend dispatch flags ---------------------------------------------
@@ -136,6 +159,8 @@ class RectWaveguideSolver extends FieldSolver2D {
 
         // Element size, see the sizing notes below.
         const h = Math.min(this.a, this.b) / 12;
+        // Wall element size: a ridge needs a few elements across its gap and its width.
+        const hWall = this.ridge ? Math.min(h, this.ridge.gap / 4, this.ridge.width / 4) : h;
 
         // --- Geometry ------------------------------------------------------------
         // Drawn wall thickness. The walls are a lossy surface impedance with no DC
@@ -144,7 +169,7 @@ class RectWaveguideSolver extends FieldSolver2D {
         const r = this.corner_radius;
         // Domain (tri_backend derives it as x in [-w/2, w/2], y in [-t_gnd, h]). With
         // rounded corners it includes the wall ring.
-        const pad = r > 0 ? tWall : 0;
+        const pad = this.wall_shaped ? tWall : 0;
         this.domain_width = this.a + 2 * pad;
         this.domain_height = this.b + pad;
         this.t_gnd = pad;
@@ -156,16 +181,28 @@ class RectWaveguideSolver extends FieldSolver2D {
         // corners: the wall is one ground ring whose hole is the guide interior.
         this.conductors = [];
         let inner = null;
-        if (r > 0) {
+        if (this.wall_shaped) {
             const x0 = -this.a / 2 - pad, x1 = this.a / 2 + pad, y0 = -pad, y1 = this.b + pad;
             // Chords per quarter arc, about a quarter element each. The wall loss is the
             // quantity that needs them: on a full-radius square guide (a circle) it is
             // 0.27% high at 19 chords and 0.15% at 38, the cutoff within 0.02% at either.
-            const n = options.corner_segments ?? Math.min(48, Math.max(8, Math.ceil(2 * Math.PI * r / h)));
-            inner = roundedRectPoly(this.a, this.b, r, n);
+            const chords = (rad) => options.corner_segments ?? Math.min(48, Math.max(8, Math.ceil(2 * Math.PI * rad / h)));
+            inner = this.ridge
+                ? ridgedPoly(this.a, this.b, r, this.ridge, chords)
+                : roundedRectPoly(this.a, this.b, r, chords(r));
             this.conductors.push(new Conductor(x0, y0, x1 - x0, y1 - y0, false, 0, null, {
                 type: 'ring', poly: new Float64Array([x0, y0, x1, y0, x1, y1, x0, y1]), hole: inner,
             }));
+        }
+
+        // Sharp ridge tips are 270-degree metal corners with a field singularity: the
+        // conductor-loss corner model takes these rectangles, whose other two corners
+        // lie outside the meshed domain.
+        this.wall_corner_rects = [];
+        if (this.ridge && !(this.ridge.tip_radius > 0)) {
+            const hs = this.ridge.width / 2, hr = this.ridge.height, far = this.b + 2 * pad;
+            if (this.ridge.bottom) this.wall_corner_rects.push({ xmin: -hs, xmax: hs, ymin: -far, ymax: hr, is_signal: false });
+            if (this.ridge.top) this.wall_corner_rects.push({ xmin: -hs, xmax: hs, ymin: this.b - hr, ymax: this.b + far, is_signal: false });
         }
 
         // Guide interior and wall thickness for the plot. `inner` is the interior outline
@@ -206,7 +243,11 @@ class RectWaveguideSolver extends FieldSolver2D {
         //
         // A shaped conductor's curves are painted at occSurfScale (0.35) of hFine, so the
         // ring keeps the wall at h with hFine scaled up by that factor.
-        this.tri_mesh_hints = { hFine: r > 0 ? h / 0.35 : h, hCoarse: h };
+        this.tri_mesh_hints = { hFine: this.wall_shaped ? hWall / 0.35 : h, hCoarse: h };
+
+        // The wall loss at a ridge converges slowly and the waveguide path has no
+        // certificate behind its pass-to-pass gate.
+        if (this.ridge) this.tri_min_converged_passes = 2;
 
         // w/t are read by generic code (mesh sizing fallbacks, plot axis fallback).
         this.w = this.a;
@@ -268,7 +309,39 @@ class RectWaveguideSolver extends FieldSolver2D {
             }
         }
 
+        this._validate_ridge(options, errors);
+
         throwIfErrors(errors);
+    }
+
+    // A ridge must leave a gap and a trough on each side, and each rounded corner must
+    // fit on the two faces it joins.
+    _validate_ridge(options, errors) {
+        const { isNum, positive, nonneg } = paramChecks(errors);
+        if (!options.ridge_top && !options.ridge_bottom) return;
+        const n0 = errors.length;
+        positive(options.ridge_width, 'ridge_width');
+        positive(options.ridge_gap, 'ridge_gap');
+        if (options.ridge_tip_radius != null) nonneg(options.ridge_tip_radius, 'ridge_tip_radius');
+        if (options.ridge_base_radius != null) nonneg(options.ridge_base_radius, 'ridge_base_radius');
+        if (errors.length > n0 || !(isNum(options.width) && isNum(options.height))
+            || !(options.width > 0 && options.height > 0)) return;
+        const a = options.width, b = options.height, s = options.ridge_width, d = options.ridge_gap;
+        const slack = 1 + 1e-9;
+        if (!(s < a)) errors.push(`ridge_width (${s}) must be less than the guide width (${a})`);
+        if (!(d < b)) errors.push(`ridge_gap (${d}) must be less than the guide height (${b})`);
+        if (!(s < a && d < b)) return;
+        const hr = (b - d) / ((options.ridge_top ? 1 : 0) + (options.ridge_bottom ? 1 : 0));
+        const rt = options.ridge_tip_radius ?? 0, rb = options.ridge_base_radius ?? 0;
+        const r0 = options.corner_radius ?? 0, trough = (a - s) / 2;
+        if (rt > s / 2 * slack) errors.push(`ridge_tip_radius (${rt}) must be at most half the ridge width (${s / 2})`);
+        if (rt + rb > hr * slack) errors.push(`ridge_tip_radius + ridge_base_radius (${rt + rb}) must be at most the ridge height (${hr})`);
+        if (rb + r0 > trough * slack) errors.push(`ridge_base_radius + corner_radius (${rb + r0}) must be at most the wall beside the ridge (${trough})`);
+        // Features this small against the guide cannot be meshed within the budget.
+        const small = Math.min(a, b) / 2000;
+        if (d < small) errors.push(`ridge_gap (${d}) is too small against the guide to mesh (need >= ${small})`);
+        if (s < small) errors.push(`ridge_width (${s}) is too small against the guide to mesh (need >= ${small})`);
+        if (trough < small) errors.push(`the wall beside the ridge (${trough}) is too small against the guide to mesh (need >= ${small})`);
     }
 
     // The triangular backend builds and owns its own mesh in TriBackend, and it is the
@@ -311,4 +384,74 @@ function roundedRectPoly(a, b, r, n) {
     return new Float64Array(pts.flat());
 }
 
-export { RectWaveguideSolver, roundedRectPoly };
+// Outline of a ridged a x b guide interior on x in [-a/2, a/2], y in [0, b] as a CCW
+// polygon (Float64Array of x, y pairs). r0 rounds the four guide corners, ridge.tip_radius
+// the corners at the free end of each ridge and ridge.base_radius those where it meets
+// the wall. chords(r) is the chord count of a quarter arc of radius r. Arcs are built as
+// in roundedRectPoly, and the outline is exactly mirror-symmetric in x.
+function ridgedPoly(a, b, r0, ridge, chords) {
+    const hs = ridge.width / 2, hr = ridge.height, rt = ridge.tip_radius, rb = ridge.base_radius;
+    // Corners of the right half, from the bottom of the symmetry plane to its top.
+    const yb = ridge.bottom ? hr : 0, yt = ridge.top ? b - hr : b;
+    const c = [[0, yb, 0]];
+    if (ridge.bottom) c.push([hs, hr, rt], [hs, 0, rb]);
+    c.push([a / 2, 0, r0], [a / 2, b, r0]);
+    if (ridge.top) c.push([hs, b, rb], [hs, b - hr, rt]);
+    c.push([0, yt, 0]);
+    const right = [];
+    for (let i = 1; i < c.length - 1; i++) {
+        const [x, y, r] = c[i];
+        if (!(r > 0)) { right.push([x, y]); continue; }
+        const dir = (p, q) => { const l = Math.hypot(q[0] - p[0], q[1] - p[1]); return [(q[0] - p[0]) / l, (q[1] - p[1]) / l]; };
+        const u = dir(c[i - 1], c[i]), w = dir(c[i], c[i + 1]);
+        const t1 = [x - r * u[0], y - r * u[1]], t2 = [x + r * w[0], y + r * w[1]];
+        const cx = t1[0] + r * w[0], cy = t1[1] + r * w[1];
+        // A left turn is an arc that runs counterclockwise about its centre.
+        const turn = Math.sign(u[0] * w[1] - u[1] * w[0]);
+        const n = Math.max(3, Math.round(chords(r)));
+        const dth = Math.PI / (2 * n);
+        const ri = r * (Math.sqrt(1 + (n - 2) * Math.PI / (2 * Math.sin(dth))) - 1) / (n - 2);
+        const th0 = Math.atan2(t1[1] - cy, t1[0] - cx);
+        right.push(t1);
+        for (let k = 1; k < n; k++) right.push([cx + ri * Math.cos(th0 + turn * k * dth), cy + ri * Math.sin(th0 + turn * k * dth)]);
+        right.push(t2);
+    }
+    const loop = [...right, ...right.slice().reverse().map(([x, y]) => [-x, y])];
+    const tol = 1e-12 * Math.max(a, b);
+    const same = (p, s) => Math.abs(p[0] - s[0]) < tol && Math.abs(p[1] - s[1]) < tol;
+    const pts = loop.filter((p, i) => !same(p, loop[(i + loop.length - 1) % loop.length]));
+    return new Float64Array(pts.flat());
+}
+
+// Estimates of the two lowest cutoff wavenumbers of a ridged guide, [kc, kc2].
+//
+// Transverse resonance of the modes with E across the gap: the gap is a parallel-plate
+// line of height d and half-length s/2, each trough one of height b shorted after
+// l = (a - s)/2, and the step between them a shunt susceptance
+//   B/Y0 = m (b kc/pi) ln(csc(pi d/(2b))),   m = 1 for two ridges, 2 for one
+// (Y0 that of the trough line). With a magnetic wall on the symmetry plane (the
+// fundamental)
+//   (b/d) tan(kc s/2) + B/Y0 = cot(kc l)
+// and with an electric wall (the next mode of that family)
+//   -(b/d) cot(kc s/2) + B/Y0 = cot(kc l).
+// The lowest mode with E along the broad wall stays near pi/b. Within about 2% of the
+// field solve for the fundamental: it places the eigensolve and the pre-solve messages.
+function ridgeCutoffs(a, b, s, d, nRidges) {
+    const l = (a - s) / 2;
+    const B = (kc) => (nRidges === 1 ? 2 : 1) * b * kc / Math.PI * Math.log(1 / Math.sin(Math.PI * d / (2 * b)));
+    // Each residual rises monotonically from -inf to its first pole.
+    const root = (fn, hi) => {
+        let lo = 0;
+        for (let i = 0; i < 80; i++) {
+            const mid = (lo + hi) / 2;
+            if (fn(mid) > 0) hi = mid; else lo = mid;
+        }
+        return (lo + hi) / 2;
+    };
+    const even = root((kc) => b / d * Math.tan(kc * s / 2) + B(kc) - 1 / Math.tan(kc * l), Math.min(Math.PI / s, Math.PI / l));
+    const odd = root((kc) => -b / d / Math.tan(kc * s / 2) + B(kc) - 1 / Math.tan(kc * l), Math.min(2 * Math.PI / s, Math.PI / l));
+    const all = [even, odd, Math.PI / b].sort((p, q) => p - q);
+    return [all[0], all[1]];
+}
+
+export { RectWaveguideSolver, roundedRectPoly, ridgedPoly, ridgeCutoffs };

@@ -391,6 +391,38 @@
         </div>
         <div class="section-content collapsed">
 
+        <!-- Rectangular waveguide only (see toggleParameterVisibility). -->
+        <div id="wg-ridge-block" style="display: none;">
+        <div class="control-group">
+            <label><input type="checkbox" id="chk_wg_ridge"> Enable Ridges <span class="help-icon" onclick="showHelpModal('wg_ridge', event)">?</span></label>
+        </div>
+        <div id="wg-ridge-params" class="nested-options" style="display: none;">
+            <div class="control-group">
+                <label>Ridges</label>
+                <div style="display: flex; gap: 12px; margin-top: 4px;">
+                    <label style="font-weight: normal;"><input type="checkbox" id="chk_wg_ridge_top" checked> Top</label>
+                    <label style="font-weight: normal;"><input type="checkbox" id="chk_wg_ridge_bottom" checked> Bottom</label>
+                </div>
+            </div>
+            <div class="control-group">
+                <label>Ridge Width</label>
+                <input type="text" class="unit-input" id="inp_wg_ridge_w" value="5 mm">
+            </div>
+            <div class="control-group">
+                <label>Ridge Gap <span class="help-icon" onclick="showHelpModal('wg_ridge_gap', event)">?</span></label>
+                <input type="text" class="unit-input" id="inp_wg_ridge_gap" value="3 mm">
+            </div>
+            <div class="control-group">
+                <label>Ridge Tip Radius <span class="help-icon" onclick="showHelpModal('wg_ridge_r', event)">?</span></label>
+                <input type="text" class="unit-input" id="inp_wg_ridge_r_tip" value="0 mm">
+            </div>
+            <div class="control-group">
+                <label>Ridge Base Radius <span class="help-icon" onclick="showHelpModal('wg_ridge_r', event)">?</span></label>
+                <input type="text" class="unit-input" id="inp_wg_ridge_r_base" value="0 mm">
+            </div>
+        </div>
+        </div>
+
         <div class="control-group">
             <label><input type="checkbox" id="chk_solder_mask"> Enable Solder Mask</label>
         </div>
@@ -1116,6 +1148,7 @@
             <label style="color:var(--text-muted); font-size:0.9em;">
                 <input type="checkbox" id="modes-shrink-domain" checked> Shrink open domain <span class="help-icon" onclick="showHelpModal('modes_shrink_domain', event)">?</span></label>
             <button id="btn-solve-modes" style="width:auto; padding:8px 18px;">Solve Modes</button>
+            <button id="modes-freeze-btn" style="width:auto; padding:6px 12px; font-size:0.85em;" title="Keep the curves of the current sweep as faint reference curves under the next sweeps">Freeze</button>
             <button id="btn-export-modes" style="width:auto; padding:8px 18px;" disabled title="A sweep: one row per frequency with the effective permittivity and attenuation of every curve. A single frequency: one row per mode.">Export CSV</button>
             <span id="modes-status" style="color:var(--text-muted); font-size:0.85em;"></span>
             <span class="help-icon" onclick="showHelpModal('modes', event)">?</span>
@@ -1458,6 +1491,10 @@
             'inp_wg_a': 'mm',
             'inp_wg_b': 'mm',
             'inp_wg_r': 'mm',
+            'inp_wg_ridge_w': 'mm',
+            'inp_wg_ridge_gap': 'mm',
+            'inp_wg_ridge_r_tip': 'mm',
+            'inp_wg_ridge_r_base': 'mm',
             'inp_bs_w': 'mm',
             'inp_bs_x_offset': 'mm',
             'inp_bs_h_bottom': 'mm',
@@ -1564,6 +1601,18 @@
         wg_r: {
             title: 'Corner Radius',
             body: '<p>Radius of the four inner corners, as left by milling or drawing the guide. Zero is a sharp-cornered rectangle, half the shorter wall is the largest value and makes that wall a full semicircle.</p><p>Rounding raises the cutoff slightly, roughly by 0.86 &middot; r<sup>2</sup> / (a &middot; b) for a small radius, and changes the wall loss. A rounded guide has no closed-form solution: the cutoff and the impedance are taken from the field solve, and the cutoffs quoted before the solve are estimates.</p>'
+        },
+        wg_ridge: {
+            title: 'Ridged Waveguide',
+            body: '<p>Adds a metal ridge centred on the top wall, the bottom wall or both (single or double ridged waveguide). The ridges load the centre of the guide capacitively, which lowers the cutoff of the fundamental mode a lot and that of the next mode very little, so the single-mode bandwidth grows. The price is a lower impedance, a higher wall loss and a lower power handling.</p><p>A ridged guide has no closed-form solution: the cutoff and the impedance are taken from the field solve, and the cutoffs quoted before the solve are estimates. The solved cutoff and single-mode limit are listed with the results. The impedance is the power-voltage one with the voltage taken across the gap at the centre of the ridge.</p>'
+        },
+        wg_ridge_gap: {
+            title: 'Ridge Gap',
+            body: '<p>Distance between the two ridges, or between a single ridge and the opposite wall. Two ridges have the same height, (b &minus; gap) / 2 each. A single ridge has height b &minus; gap.</p>'
+        },
+        wg_ridge_r: {
+            title: 'Ridge Corner Radii',
+            body: '<p><b>Tip radius</b> rounds the two outer corners at the free end of each ridge, next to the gap. It is at most half the ridge width, which makes the end a full semicircle.</p><p><b>Base radius</b> is the fillet in the two inner corners where a ridge meets the wall.</p><p>The two radii together must fit on the side of the ridge, and the base radius together with the guide corner radius on the wall beside it.</p><p>A sharp tip (zero radius) has a field singularity: the current density on a perfect conductor grows without limit towards the corner. The wall loss then uses a corner model that stops the growth at the skin depth, and it needs more mesh refinement than a rounded tip.</p>'
         },
         wg_z0: {
             title: 'Waveguide Impedance',
@@ -2078,6 +2127,7 @@
         for (const id of Object.values(SELF_BOUNDED_PARAM_DIVS)) {
             document.getElementById(id).style.display = 'none';
         }
+        document.getElementById('wg-ridge-block').style.display = tlType === 'rect_waveguide' ? 'block' : 'none';
         const oneSurface = !!SELF_BOUNDED_PARAM_DIVS[tlType];
         // Custom geometry sets plating per conductor in its editor: the whole block is
         // hidden by a body class, whatever the checkbox toggles set on it.
@@ -2253,6 +2303,9 @@
         document.getElementById('chk_plating').addEventListener('change', () => {
             toggleCheckboxSection('chk_plating', 'plating-params');
         });
+        document.getElementById('chk_wg_ridge').addEventListener('change', () => {
+            toggleCheckboxSection('chk_wg_ridge', 'wg-ridge-params');
+        });
 
         document.getElementById('mesh_backend').addEventListener('change', () => {
             enforceBackendForType();
@@ -2265,6 +2318,7 @@
         toggleCheckboxSection('chk_enclosure', 'enclosure-params');
         document.getElementById('modes-shrink-domain').disabled = document.getElementById('chk_enclosure').checked;
         toggleCheckboxSection('chk_plating', 'plating-params');
+        toggleCheckboxSection('chk_wg_ridge', 'wg-ridge-params');
 
         // Setup unit parsing for all unit-input fields
         document.querySelectorAll('.unit-input').forEach(input => {

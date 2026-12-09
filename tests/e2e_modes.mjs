@@ -105,6 +105,19 @@ try {
         return out;
     });
     console.log('attenuation:', JSON.stringify(att));
+    // Freeze keeps the curves as faint copies under the active ones, Unfreeze drops them.
+    const frz = await page.evaluate(() => {
+        const btn = document.getElementById('modes-freeze-btn');
+        const plot = document.getElementById('modes-sweep-plot');
+        btn.click();
+        const on = { n: plot.data.length, faint: plot.data.filter(t => t.hoverinfo === 'skip').length, text: btn.textContent,
+            sameColor: plot.data[0].line.color === plot.data[plot.data.length / 2].line.color };
+        btn.click();
+        return { on, off: plot.data.length, text: btn.textContent };
+    });
+    console.log('freeze:', JSON.stringify(frz));
+    const freezeOk = frz.on.n === 2 * before.curves && frz.on.faint === before.curves && frz.on.sameColor
+        && frz.on.text === 'Unfreeze' && frz.off === before.curves && frz.text === 'Freeze';
     // A click on a row of the list (a real click: the sweep plot above must not cover
     // the list) shows that mode and makes its curve stand out.
     const last = before.rows - 1;
@@ -146,7 +159,7 @@ try {
         mesh: !!document.getElementById('modes-plot')._modesMesh,
     }));
     console.log('sweep:', JSON.stringify(before), '-> 10 GHz', JSON.stringify(after));
-    sweepOk = rowOk && csvOk && before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps
+    sweepOk = rowOk && csvOk && freezeOk && before.curves >= 1 && before.rows >= 1 && after.rows >= 1 && after.mesh && before.eps !== after.eps
         && att.total && att.cond && att.diel && att.cells.every(c => parseFloat(c) > 0);
 } catch (e) { console.log('sweep failed:', e.message); }
 console.log('mode sweep plots and lists a clicked frequency:', sweepOk);

@@ -373,4 +373,76 @@ console.log('\n=== square guide at full corner radius = circular guide (TE11) ==
     }
 }
 
+// ---------------------------------------------------------------- ridged waveguide
+// Ridges have no closed form, so the anchors are identities and limits:
+//   - the fundamental has E normal to the horizontal mid-plane of a double-ridged guide,
+//     which is therefore an electric wall: a single ridge with gap d in height b has the
+//     kc of a double ridge with gap 2d in height 2b, and half its Zpv;
+//   - a top ridge and a bottom ridge are mirror images;
+//   - a small tip radius tends to the sharp ridge, whose wall loss comes from the corner
+//     model;
+//   - the transverse-resonance estimate is within a few percent of the solve;
+//   - the second cutoff agrees with the Modes solve.
+console.log('\n=== ridged waveguide ===');
+{
+    const S = 5e-3, D = 3e-3;
+    const ridge = (o) => build({ ridge_width: S, ridge_gap: D, ...o });
+    const kcOf = (g) => g._triBackend._wg.kcRaw;
+
+    const dbl = await ridge({ ridge_top: true, ridge_bottom: true });
+    const wg = dbl._triBackend._wg;
+    check('ridged: kc is the solved one', wg.gated === false);
+    check('ridged: the ridges lower the cutoff', kcOf(dbl) < 0.7 * kc, pct(kcOf(dbl), kc));
+    near('ridged: kc against the transverse-resonance estimate', kcOf(dbl), dbl.kc_analytic, 3);
+    const fcD = C0 * kcOf(dbl) / (2 * Math.PI), f = 1.5 * fcD;
+    const m = await at(dbl, f);
+    near('ridged: eps_eff = 1 - (kc/k0)^2', m.eps_eff, 1 - (kcOf(dbl) / (2 * Math.PI * f / C0)) ** 2, 0.1);
+    near('ridged: Zc.re = kappa * Z_TE', m.Zc.re, wg.kappa * m.Z_TE, 0.1);
+    check('ridged: Zpv is below the plain guide (voltage across the gap)', wg.kappa < 0.7 * KAPPA, String(wg.kappa));
+    check('ridged: wall loss is above the plain guide at the same f/fc',
+        m.alpha_c > NP_TO_DB * forms(1.0, 0).alphaC(1.5 * forms(1.0, 0).fc), String(m.alpha_c));
+
+    // Second cutoff: solved, and the one the Modes solve lists.
+    const fTop = 1.3 * m.fc2;
+    const modes = await quiet(() => new RectWaveguideSolver({ width: A, height: B, ridge_top: true, ridge_bottom: true,
+        ridge_width: S, ridge_gap: D, freq: fTop }).solveModes(fTop, 6));
+    const cut = modes.modes.filter(x => x.status === 'propagating')
+        .map(x => fTop * Math.sqrt(1 - x.eps_eff)).sort((p, q) => p - q);
+    near('ridged: second cutoff against the Modes solve', m.fc2, cut[1], 0.5);
+    near('ridged: second cutoff against its estimate', m.fc2, dbl.fc2, 3);
+    check('ridged: single-mode band is wider than the plain guide (2:1)', m.fc2 / m.fc > 3, (m.fc2 / m.fc).toFixed(2));
+    check('ridged: over-moded warning follows the solved second cutoff',
+        !(await warnsOf(dbl, 0.97 * m.fc2)).some(w => w.type === 'wg-overmoded') &&
+        (await warnsOf(dbl, 1.03 * m.fc2)).some(w => w.type === 'wg-overmoded'));
+
+    // Image identity.
+    const half = await ridge({ ridge_bottom: true, height: B / 2, ridge_gap: D / 2 });
+    near('ridged: single ridge on the image plane has the same kc', kcOf(half), kcOf(dbl), 0.2);
+    near('ridged: and half the Zpv', half._triBackend._wg.kappa, wg.kappa / 2, 1);
+
+    // Mirror image.
+    const bot = await ridge({ ridge_bottom: true }), top = await ridge({ ridge_top: true });
+    near('ridged: top and bottom single ridge, kc', kcOf(top), kcOf(bot), 0.1);
+    const fb = 1.5 * C0 * kcOf(bot) / (2 * Math.PI);
+    const mb = await at(bot, fb), mt = await at(top, fb);
+    near('ridged: top and bottom single ridge, Zpv', mt.Zc.re, mb.Zc.re, 0.2);
+    near('ridged: top and bottom single ridge, alpha_c', mt.alpha_c, mb.alpha_c, 2);
+
+    // Sharp tips against a small radius (20 um on a 5 mm ridge).
+    const tiny = await ridge({ ridge_top: true, ridge_bottom: true, ridge_tip_radius: 20e-6 });
+    near('ridged: tip radius -> 0, kc', kcOf(tiny), kcOf(dbl), 0.2);
+    near('ridged: tip radius -> 0, Zpv', tiny._triBackend._wg.kappa, wg.kappa, 0.3);
+    near('ridged: tip radius -> 0, alpha_c (corner model)', (await at(tiny, f)).alpha_c, m.alpha_c, 5);
+
+    // Rounded ridge with a lossy fill: alpha_d keeps its closed form in the solved kc.
+    const er = 2.1, tand = 1e-3;
+    const fill = await ridge({ ridge_top: true, ridge_bottom: true, ridge_tip_radius: 0.5e-3, ridge_base_radius: 1e-3,
+        corner_radius: 1e-3, epsilon_r: er, tan_delta: tand });
+    const kf = kcOf(fill), ff = 1.5 * C0 * kf / (2 * Math.PI * Math.sqrt(er)), k0 = 2 * Math.PI * ff / C0;
+    const mf = await at(fill, ff);
+    near('ridged, filled: fc scales with 1/sqrt(er)', mf.fc, C0 * kf / (2 * Math.PI * Math.sqrt(er)), 0.01);
+    near('ridged, filled: alpha_d', mf.alpha_d, NP_TO_DB * k0 * k0 * er * tand / (2 * Math.sqrt(k0 * k0 * er - kf * kf)), 0.3);
+    check('ridged, filled: rounding the ridge raises kc', kf > kcOf(dbl), pct(kf, kcOf(dbl)));
+}
+
 done();

@@ -42,7 +42,10 @@ export function polyRadiusForArea(r, n) {
 // --- Shape descriptors ----------------------------------------------------------
 //
 //   { type: 'polygon', poly: Float64Array }     convex, CCW
-//   { type: 'ring',    poly, hole }             convex outer and hole loops, CCW
+//   { type: 'ring',    poly, hole }             convex outer and hole loops, CCW (the
+//                                               hole of a ridged waveguide wall has
+//                                               reentrant corners, which the signed
+//                                               distance and the mesher handle)
 //
 // Custom geometry primitives (trapezoid, n-gon, n-gon ring) carry a few optional fields:
 //   faces     - face name per polygon edge (edge i runs from vertex i to i + 1): 'top',
@@ -116,6 +119,7 @@ function convexSignedDist(poly, x, y) {
     const e = edgeData(poly);
     const { ax, ay, ex, ey, len } = e;
     const n = len.length;
+    if (e.concave) return concaveSignedDist(e, x, y);
     const edgeDist = i => ((x - ax[i]) * ey[i] - (y - ay[i]) * ex[i]) / len[i];
     // A regular polygon: the edge whose normal points closest to the direction of the
     // point holds the maximum, its neighbours cover ties. Near the centre every edge is
@@ -142,8 +146,30 @@ function convexSignedDist(poly, x, y) {
     return best;
 }
 
+// Signed distance to a polygon with reentrant corners (the interior of a ridged
+// waveguide): the distance to the nearest edge, negative inside by the crossing count
+// of a ray towards +x.
+function concaveSignedDist(e, x, y) {
+    const { ax, ay, ex, ey, len } = e;
+    const n = len.length;
+    let d2 = Infinity, inside = false;
+    for (let i = 0; i < n; i++) {
+        if (!(len[i] > 0)) continue;
+        const px = x - ax[i], py = y - ay[i];
+        const t = Math.max(0, Math.min(1, (px * ex[i] + py * ey[i]) / (len[i] * len[i])));
+        const qx = px - t * ex[i], qy = py - t * ey[i];
+        const q = qx * qx + qy * qy;
+        if (q < d2) d2 = q;
+        const by = ay[i] + ey[i];
+        if ((ay[i] > y) !== (by > y) && px < ex[i] * py / ey[i]) inside = !inside;
+    }
+    const d = Math.sqrt(d2);
+    return inside ? -d : d;
+}
+
 // Per-edge start point, direction and length of a polygon, memoized on the array, and
-// for a regular polygon the centre and the angle of its first edge normal.
+// for a regular polygon the centre and the angle of its first edge normal. concave: the
+// CCW polygon has a reentrant corner.
 const _edgeData = new WeakMap();
 function edgeData(poly) {
     let e = _edgeData.get(poly);
@@ -159,7 +185,14 @@ function edgeData(poly) {
         len[i] = Math.hypot(ex[i], ey[i]);
         cx += ax[i] / n; cy += ay[i] / n;
     }
-    e = { ax, ay, ex, ey, len, regular: null };
+    e = { ax, ay, ex, ey, len, regular: null, concave: false };
+    // A right turn between successive edges, beyond roundoff.
+    for (let i = 0, k = -1; i < 2 * n && !e.concave; i++) {
+        const j = i % n;
+        if (!(len[j] > 0)) continue;
+        if (k >= 0 && ex[k] * ey[j] - ey[k] * ex[j] < -1e-12 * len[k] * len[j]) e.concave = true;
+        k = j;
+    }
     if (n >= 8) {
         const step = TWO_PI / n;
         let ok = true, apothem = Infinity;

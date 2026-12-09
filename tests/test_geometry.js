@@ -15,7 +15,7 @@
 import { MicrostripSolver } from '../src/microstrip.js';
 import { BroadsideStriplineSolver } from '../src/broadside_stripline.js';
 import { CoaxSolver } from '../src/coax.js';
-import { RectWaveguideSolver } from '../src/rect_waveguide.js';
+import { RectWaveguideSolver, ridgeCutoffs } from '../src/rect_waveguide.js';
 import { buildSolverFromParams } from '../src/solver_factory.js';
 import { _clipDomain, condRectsOf, groundBodyCount } from '../src/tri_solver/occ_to_mesh.js';
 import { polyRadiusForArea, shapeArea, shapeContains,
@@ -514,6 +514,97 @@ const { trace_width: W, substrate_height: H, trace_thickness: T, gnd_thickness: 
         minSeg = Math.min(minSeg, Math.hypot(fh[2 * j] - fh[2 * i], fh[2 * j + 1] - fh[2 * i + 1]));
     }
     check('rounded waveguide: full radius has no zero-length side', minSeg > 1e-6 * B, String(minSeg));
+}
+
+// Ridged waveguide: the wall ring's hole is the ridged interior outline.
+{
+    const A = 22.86e-3, B = 10.16e-3, S = 5e-3, D = 3e-3;
+    const near = (a, b, tol = 1e-9) => Math.abs(a - b) <= tol * Math.max(Math.abs(a), Math.abs(b), 1e-30);
+    const mk = (o) => new RectWaveguideSolver({ width: A, height: B, ridge_width: S, ridge_gap: D, ...o });
+    const outline = (g) => {
+        const h = g.conductors[0].shape.hole, n = h.length >> 1;
+        let area = 0, reentrant = 0, asym = 0, minSeg = Infinity;
+        for (let i = 0; i < n; i++) {
+            const j = (i + 1) % n, k = (i + 2) % n;
+            area += (h[2 * i] * h[2 * j + 1] - h[2 * j] * h[2 * i + 1]) / 2;
+            const cr = (h[2 * j] - h[2 * i]) * (h[2 * k + 1] - h[2 * j + 1])
+                     - (h[2 * j + 1] - h[2 * i + 1]) * (h[2 * k] - h[2 * j]);
+            if (cr < -1e-15) reentrant++;
+            minSeg = Math.min(minSeg, Math.hypot(h[2 * j] - h[2 * i], h[2 * j + 1] - h[2 * i + 1]));
+            // Vertex i mirrors vertex n - 1 - i.
+            const m = n - 1 - i;
+            asym = Math.max(asym, Math.abs(h[2 * i] + h[2 * m]), Math.abs(h[2 * i + 1] - h[2 * m + 1]));
+        }
+        return { n, area, reentrant, asym, minSeg };
+    };
+
+    const none = mk({});
+    check('ridged waveguide: no ridge selected leaves the plain guide',
+        none.ridge === null && none.conductors.length === 0 && near(none.kc_analytic, Math.PI / A));
+
+    const dbl = mk({ ridge_top: true, ridge_bottom: true });
+    const od = outline(dbl);
+    check('ridged waveguide: the wall is one ground ring in a padded domain',
+        dbl.conductors.length === 1 && dbl.conductors[0].shape.type === 'ring' && !dbl.conductors[0].is_signal &&
+        near(dbl.domain_width, A + 2 * dbl.enclosure_walls.thickness));
+    check('ridged waveguide: two ridges share the height (b - gap)/2', near(dbl.ridge.height, (B - D) / 2));
+    check('ridged waveguide: sharp double ridge is a 12-vertex outline with 4 reentrant corners',
+        od.n === 12 && od.reentrant === 4 && od.asym === 0, JSON.stringify(od));
+    check('ridged waveguide: double ridge interior area', near(od.area, A * B - S * (B - D), 1e-12));
+    check('ridged waveguide: both sharp tips go to the corner loss model', dbl.wall_corner_rects.length === 2);
+
+    const bot = mk({ ridge_bottom: true }), top = mk({ ridge_top: true });
+    const ob = outline(bot);
+    check('ridged waveguide: one ridge has the height b - gap', near(bot.ridge.height, B - D));
+    check('ridged waveguide: sharp single ridge is an 8-vertex outline with 2 reentrant corners',
+        ob.n === 8 && ob.reentrant === 2 && near(ob.area, A * B - S * (B - D), 1e-12), JSON.stringify(ob));
+    const inside = (g, x, y) => shapeContains(g.conductors[0], x, y, 0);
+    check('ridged waveguide: a bottom ridge is metal below the gap and open above it',
+        inside(bot, 0, (B - D) / 2) && !inside(bot, 0, B - D / 2) && !inside(bot, S, (B - D) / 2));
+    check('ridged waveguide: a top ridge is the mirror image',
+        inside(top, 0, B - (B - D) / 2) && !inside(top, 0, D / 2) && !inside(top, S, B - (B - D) / 2));
+    check('ridged waveguide: top and bottom ridges share the cutoff estimates',
+        top.fc === bot.fc && top.fc2 === bot.fc2);
+
+    // Rounded corners: tip arcs add area to the interior, base fillets remove it.
+    const RT = 0.5e-3, RB = 1e-3, R0 = 1.5e-3;
+    const rnd = mk({ ridge_top: true, ridge_bottom: true, ridge_tip_radius: RT, ridge_base_radius: RB, corner_radius: R0 });
+    const or = outline(rnd);
+    const q = 1 - Math.PI / 4;
+    check('ridged waveguide: rounded outline has the area of the rounded shape',
+        near(or.area, A * B - S * (B - D) + 4 * q * RT * RT - 4 * q * RB * RB - 4 * q * R0 * R0, 1e-12),
+        `${or.area}`);
+    check('ridged waveguide: rounded outline is mirror-symmetric with no zero-length side',
+        or.asym === 0 && or.minSeg > 1e-6 * B && or.reentrant > 4, JSON.stringify(or));
+    check('ridged waveguide: rounded tips do not use the corner loss model', rnd.wall_corner_rects.length === 0);
+    // Full tip radius: the flat end of the ridge vanishes.
+    const fullTip = outline(mk({ ridge_bottom: true, ridge_tip_radius: S / 2 }));
+    check('ridged waveguide: full tip radius has no zero-length side', fullTip.minSeg > 1e-6 * B, String(fullTip.minSeg));
+
+    check('ridged waveguide: the ridge lowers the first cutoff estimate and keeps the second near TE20',
+        dbl.fc < 0.75 * none.fc && Math.abs(dbl.fc2 / none.fc2 - 1) < 0.15,
+        `${(dbl.fc / 1e9).toFixed(3)} / ${(dbl.fc2 / 1e9).toFixed(3)} GHz`);
+    // A ridge of nearly no height tends to the plain guide.
+    const [k1] = ridgeCutoffs(A, B, S, B * (1 - 1e-6), 2);
+    check('ridged waveguide: cutoff estimate tends to pi/a as the ridge vanishes', near(k1, Math.PI / A, 1e-3), `${k1}`);
+
+    const rejects = (o, label) => {
+        try { mk({ ridge_bottom: true, ...o }); }
+        catch { check(`ridged waveguide: rejects ${label}`, true); return; }
+        check(`ridged waveguide: rejects ${label}`, false);
+    };
+    rejects({ ridge_width: A }, 'a ridge as wide as the guide');
+    rejects({ ridge_width: 0 }, 'a zero ridge width');
+    rejects({ ridge_gap: B }, 'a gap as tall as the guide');
+    rejects({ ridge_gap: -1e-3 }, 'a negative gap');
+    rejects({ ridge_tip_radius: 0.51 * S }, 'a tip radius above half the ridge width');
+    rejects({ ridge_tip_radius: 2e-3, ridge_base_radius: (B - D) - 1.9e-3 }, 'radii that do not fit on the ridge side');
+    rejects({ ridge_base_radius: 5e-3, corner_radius: 4.5e-3 }, 'a base radius that runs into the guide corner');
+    rejects({ ridge_gap: B / 5000 }, 'a gap too small to mesh');
+    // Ridge parameters are ignored without a ridge.
+    let ok = true;
+    try { new RectWaveguideSolver({ width: A, height: B, ridge_width: -1, ridge_gap: NaN }); } catch { ok = false; }
+    check('ridged waveguide: ridge dimensions are not validated without a ridge', ok);
 }
 
 done();

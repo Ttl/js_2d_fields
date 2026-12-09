@@ -4,7 +4,7 @@ import { applyZ0Definition, Z0_DEFINITIONS, Z0_DEFAULT } from './line_params.js'
 import { exportSnP, downloadFile } from './snp_export.js';
 import { darkAxis, darkBackground, draw, fieldsHaveWantedView, currentViewWanted, drawResultsPlot, drawSParamPlot, drawParameterSweepPlot, setGlobals, getScaleRange, setScaleRange, getActualDataRange,
     freeze, unfreeze, isFrozen, conductorFillShapes, dielectricFillShapes, computeGeometryView, displayTop, plotShiftMM, shiftPlotX,
-    centroidHoverTrace, triMeanE, updateTriImage } from './plot.js';
+    centroidHoverTrace, triMeanE, updateTriImage, PLOTLY_COLORS } from './plot.js';
 import { initCustomGeometryEditor, activateCustomGeometry, validateCustomGeometry, getCustomGeometryText, setCustomGeometryText,
          getCustomOverrides, customSweepParams, flushCustomGeometryEdits } from './custom_geometry_editor.js';
 import { solverToGeometryText, setParamInText } from './custom_geometry_text.js';
@@ -52,6 +52,7 @@ let modesSelectedIdx = -1;       // index into modesResult.modes of the plotted 
 let modesFieldCache = new Map(); // mode index, field grid fetched from the worker
 let modesSweep = null;           // last mode sweep: { freqs, tracks, anchors, ... }
 let modesSweepIdx = 0;           // sweep point the mode list shows
+let frozenModesSweep = null;     // { freqs, tracks } copy drawn faint under the sweep plot
 let modesSolver = null;          // INDEPENDENT solver for the Modes tab — built from the
                                  // sidebar geometry but kept separate from the main `solver`,
                                  // so solving modes never disturbs the main solve's results.
@@ -89,6 +90,10 @@ const SWEEP_PARAM_CONFIG = {
     wg_er:              { label: 'Permittivity',             inputId: 'inp_wg_er',     group: 'waveguide' },
     wg_tand:            { label: 'Loss Tangent',             inputId: 'inp_wg_tand',   group: 'waveguide' },
     wg_sigma:           { label: 'Conductivity',             inputId: 'inp_wg_sigma', fixedUnit: 'S/m', group: 'waveguide' },
+    wg_ridge_w:         { label: 'Ridge Width',              inputId: 'inp_wg_ridge_w',      group: 'wg_ridge' },
+    wg_ridge_gap:       { label: 'Ridge Gap',                inputId: 'inp_wg_ridge_gap',    group: 'wg_ridge' },
+    wg_ridge_r_tip:     { label: 'Ridge Tip Radius',         inputId: 'inp_wg_ridge_r_tip',  group: 'wg_ridge' },
+    wg_ridge_r_base:    { label: 'Ridge Base Radius',        inputId: 'inp_wg_ridge_r_base', group: 'wg_ridge' },
     // Differential types only
     trace_spacing:      { label: 'Trace Spacing',        inputId: 'inp_trace_spacing', group: 'diff' },
     // GCPW types only
@@ -278,6 +283,15 @@ const DEFAULT_SETTINGS = {
     wg_er: 1.0,
     wg_tand: 0,
     wg_sigma: 5.8e7,
+    // Ridges: a width and the gap they leave, with the corner radii at the free end
+    // (tip) and at the wall (base).
+    wg_ridge: 0,
+    wg_ridge_top: 1,
+    wg_ridge_bottom: 1,
+    wg_ridge_w: 5,       // mm
+    wg_ridge_gap: 3,     // mm
+    wg_ridge_r_tip: 0,   // mm
+    wg_ridge_r_base: 0,  // mm
 
     // Custom geometry: the geometry text and the conductor conductivity.
     custom_geom: '',
@@ -395,6 +409,13 @@ const SETTINGS_FIELDS = [
     ['wg_er', 'inp_wg_er', 'num', 'sphl'],
     ['wg_tand', 'inp_wg_tand', 'num', 'sphl'],
     ['wg_sigma', 'inp_wg_sigma', 'num', 'sphl'],
+    ['wg_ridge', 'chk_wg_ridge', 'chk', 'sphl'],
+    ['wg_ridge_top', 'chk_wg_ridge_top', 'chk', 'sphl'],
+    ['wg_ridge_bottom', 'chk_wg_ridge_bottom', 'chk', 'sphl'],
+    ['wg_ridge_w', 'inp_wg_ridge_w', 'unit', 'sphl'],
+    ['wg_ridge_gap', 'inp_wg_ridge_gap', 'unit', 'sphl'],
+    ['wg_ridge_r_tip', 'inp_wg_ridge_r_tip', 'unit', 'sphl'],
+    ['wg_ridge_r_base', 'inp_wg_ridge_r_base', 'unit', 'sphl'],
     // Eye tab
     ...EYE_FIELDS.map(([key, id, kind]) => [key, id, kind, 's']),
 ];
@@ -573,7 +594,7 @@ function settingsFromURL(encoded) {
 function syncCheckboxSections() {
     [['chk_solder_mask', 'solder-mask-params'], ['chk_top_diel', 'top-diel-params'],
      ['chk_gnd_cut', 'gnd-cut-params'], ['chk_enclosure', 'enclosure-params'],
-     ['chk_plating', 'plating-params']].forEach(([id, sectionId]) => {
+     ['chk_plating', 'plating-params'], ['chk_wg_ridge', 'wg-ridge-params']].forEach(([id, sectionId]) => {
         const checkbox = document.getElementById(id);
         const section = document.getElementById(sectionId);
         if (checkbox && section) {
@@ -1589,15 +1610,28 @@ function renderModesSweepPlot() {
     const yOf = t => isEps ? t.eps : quantity === 'alpha_total' ? add(t.alpha_c, t.alpha_d) : t[quantity];
     const yTitle = { eps: 'ε_eff', alpha_total: 'Attenuation (dB/m)', alpha_c: 'Conductor attenuation (dB/m)',
         alpha_d: 'Dielectric attenuation (dB/m)' }[quantity];
+    const colorOf = k => PLOTLY_COLORS[k % PLOTLY_COLORS.length];
     const traces = modesSweep.tracks.map((t, k) => ({
         x: fG, y: yOf(t), type: 'scatter', mode: 'lines', connectgaps: false,
         name: `${k}${t.parity ? ' ' + t.parity : ''}${t.status === 'propagating' ? '' : ' (' + t.status + ')'}`,
         // The curve of the mode selected in the list stands out, the others are dimmed.
-        line: { dash: DASH[t.status] || 'solid', width: k === selTrack ? 3.5 : 1.5 },
+        line: { dash: DASH[t.status] || 'solid', width: k === selTrack ? 3.5 : 1.5, color: colorOf(k) },
         opacity: selTrack == null || k === selTrack ? 1 : 0.45,
         customdata: t.eps.map(() => k),
         hovertemplate: '%{x:.4g} GHz<br>' + (isEps ? '&epsilon;<sub>eff</sub> %{y:.4f}' : '%{y:.4g} dB/m') + '<extra>mode ' + k + '</extra>',
     }));
+    // Frozen curves go underneath, faint, in the colour of the curve of the same number.
+    // They take no hover, so a click always lands on a curve of the current sweep.
+    if (frozenModesSweep) {
+        const fz = frozenModesSweep;
+        const fzG = fz.freqs.map(f => f * 1e-9);
+        const hasY = t => isEps || (t.alpha_c && t.alpha_d);
+        traces.unshift(...fz.tracks.map((t, k) => hasY(t) ? {
+            x: fzG, y: yOf(t), type: 'scatter', mode: 'lines', connectgaps: false,
+            line: { dash: DASH[t.status] || 'solid', width: 1.5, color: colorOf(k) },
+            opacity: 0.35, showlegend: false, hoverinfo: 'skip',
+        } : null).filter(Boolean));
+    }
     const fSel = fG[modesSweepIdx];
     const layout = {
         // The height of the element: an automatic one can come out taller and cover
@@ -2084,8 +2118,8 @@ async function runSimulation() {
     for (const w of solver.openBoundaryWarnings({ clearance: false })) log(`⚠ Warning: ${w}`);
     if (solver.mode_type === 'waveguide') {
         // State the single-mode limitation and the usable band up front, every solve.
-        // With rounded corners the cutoffs known before the solve are estimates.
-        const est = solver.corner_radius > 0 ? 'about ' : '';
+        // With rounded corners or ridges the cutoffs known before the solve are estimates.
+        const est = solver.wall_shaped ? 'about ' : '';
         log(`Rectangular waveguide: fundamental mode only ` +
             `(cutoff ${est}${(solver.fc / 1e9).toFixed(3)} GHz, single-mode up to ` +
             `${est}${(solver.fc2 / 1e9).toFixed(3)} GHz).`);
@@ -2261,8 +2295,13 @@ async function runSimulation() {
         } else {
             const zc = r => fmtZc(r, r.result.modes[0].Zc);
             const eps = r => r.result.modes[0].eps_eff.toFixed(3);
+            // Cutoffs of a waveguide from the field solve (rounded corners and ridges
+            // have estimates only before it).
+            const wgMode = rows.length ? rows[0].result.modes[0] : null;
+            const cutoffStr = wgMode && wgMode.fc > 0 && wgMode.fc2 > 0
+                ? `Cutoff: ${(wgMode.fc / 1e9).toFixed(3)} GHz, single-mode up to ${(wgMode.fc2 / 1e9).toFixed(3)} GHz\n` : '';
             log(`\nRESULTS:\n` +
-                     `----------------------\n` +
+                     `----------------------\n` + cutoffStr +
                      (!firstRow
                         ? `Below cutoff across the whole sweep — attenuation only.\n`
                         : freqLine +
@@ -2392,6 +2431,7 @@ function updateSweepParamList() {
         stripline: isStripline,
         coax: isCoax,
         waveguide: isWaveguide,
+        wg_ridge: isWaveguide && document.getElementById('chk_wg_ridge').checked,
         custom: isCustom,
         sm: useSm && !isSelfBounded,
         top_diel: useTopDiel && !isSelfBounded,
@@ -2680,7 +2720,7 @@ function bindEvents() {
     document.getElementById('sweep-x-selector').addEventListener('change', autoFillSweepRange);
 
     document.getElementById('tl_type').addEventListener('change', updateSweepParamList);
-    ['chk_solder_mask','chk_top_diel','chk_gnd_cut','chk_enclosure','chk_plating']
+    ['chk_solder_mask','chk_top_diel','chk_gnd_cut','chk_enclosure','chk_plating','chk_wg_ridge']
         .forEach(id => document.getElementById(id).addEventListener('change', updateSweepParamList));
 
     updateSweepParamList();
@@ -2796,6 +2836,13 @@ function bindEvents() {
                     `!   Broad wall a: ${(p.wg_a * 1e6).toFixed(1)} um`,
                     `!   Narrow wall b: ${(p.wg_b * 1e6).toFixed(1)} um`,
                     `!   Corner radius: ${((p.wg_r || 0) * 1e6).toFixed(1)} um`,
+                    ...(p.wg_ridge && (p.wg_ridge_top || p.wg_ridge_bottom) ? [
+                        `!   Ridges: ${[p.wg_ridge_top && 'top', p.wg_ridge_bottom && 'bottom'].filter(Boolean).join(' and ')}`,
+                        `!   Ridge width: ${(p.wg_ridge_w * 1e6).toFixed(1)} um`,
+                        `!   Ridge gap: ${(p.wg_ridge_gap * 1e6).toFixed(1)} um`,
+                        `!   Ridge tip radius: ${((p.wg_ridge_r_tip || 0) * 1e6).toFixed(1)} um`,
+                        `!   Ridge base radius: ${((p.wg_ridge_r_base || 0) * 1e6).toFixed(1)} um`,
+                    ] : []),
                     `!   Fill permittivity: ${p.wg_er}`,
                     `!   Loss tangent: ${p.wg_tand}`,
                     `!   Wall conductivity: ${p.wg_sigma.toExponential(2)} S/m`,
@@ -2983,6 +3030,17 @@ function bindEvents() {
         });
     }
     document.getElementById('modes-sweep-quantity')?.addEventListener('change', renderModesSweepPlot);
+    const modesFreezeBtn = document.getElementById('modes-freeze-btn');
+    if (modesFreezeBtn) {
+        modesFreezeBtn.addEventListener('click', () => {
+            if (frozenModesSweep) frozenModesSweep = null;
+            else if (modesSweep) frozenModesSweep = JSON.parse(JSON.stringify({ freqs: Array.from(modesSweep.freqs), tracks: modesSweep.tracks }));
+            else return;
+            modesFreezeBtn.textContent = frozenModesSweep ? 'Unfreeze' : 'Freeze';
+            modesFreezeBtn.classList.toggle('freeze-active', !!frozenModesSweep);
+            renderModesSweepPlot();
+        });
+    }
     document.getElementById('btn-export-modes')?.addEventListener('click', exportModesCsv);
 
     // Plot options redraw the solved fields.

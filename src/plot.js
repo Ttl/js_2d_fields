@@ -2211,4 +2211,4 @@ function isFrozen() { return frozenResultsData !== null; }
 
 export { darkAxis, darkBackground, draw, fieldsHaveWantedView, currentViewWanted, drawResultsPlot, drawSParamPlot, drawParameterSweepPlot, setGlobals, setCurrentView, getScaleRange, setScaleRange, getActualDataRange,
     freeze, unfreeze, isFrozen, conductorFillShapes, dielectricFillShapes, computeGeometryView, displayTop, plotShiftMM, shiftPlotX,
-    centroidHoverTrace, triMeanE, updateTriImage };
+    centroidHoverTrace, triMeanE, updateTriImage, PLOTLY_COLORS };

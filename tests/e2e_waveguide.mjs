@@ -187,6 +187,100 @@ check('the view frames the whole cross-section including the walls',
         rounded.rings === 1 && rounded.vertices > 20, JSON.stringify(rounded));
 }
 
+// ---- ridges (Advanced Options) ----
+// The page holds the restored 19.05 x 9.525 mm guide with a 1.5 mm corner radius.
+{
+    const ridgeUi = () => page.evaluate(() => ({
+        block: document.getElementById('wg-ridge-block').style.display,
+        params: document.getElementById('wg-ridge-params').style.display,
+        sweepOpts: [...document.getElementById('sweep-x-selector').options].map(o => o.value),
+    }));
+    const off = await ridgeUi();
+    check('ridge option shows for the waveguide with its parameters folded',
+        off.block === 'block' && off.params === 'none' && !off.sweepOpts.some(k => k.startsWith('wg_ridge')), JSON.stringify(off));
+    const set = async (id, v) => {
+        await page.evaluate(([id, v]) => {
+            const el = document.getElementById(id);
+            if (el.type === 'checkbox') { el.checked = v; el.dispatchEvent(new Event('change', { bubbles: true })); }
+            else { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); }
+        }, [id, v]);
+        await page.waitForTimeout(150);
+    };
+    await set('chk_wg_ridge', true);
+    await set('chk_wg_ridge_bottom', false);
+    await set('inp_wg_ridge_w', '4 mm');
+    await set('inp_wg_ridge_gap', '2.5 mm');
+    await set('inp_wg_ridge_r_tip', '0.4 mm');
+    await set('inp_wg_ridge_r_base', '0.6 mm');
+    const on = await ridgeUi();
+    check('ticking it opens the ridge parameters and adds them to the sweep list',
+        on.params === 'block' && ['wg_ridge_w', 'wg_ridge_gap', 'wg_ridge_r_tip', 'wg_ridge_r_base'].every(k => on.sweepOpts.includes(k)),
+        JSON.stringify(on));
+
+    await page.click('[data-tab="geometry"]');
+    await page.waitForTimeout(800);
+    const drawn = await page.evaluate(() => {
+        const shapes = document.getElementById('sim_canvas').layout.shapes || [];
+        const rings = shapes.filter(s => s.type === 'path' && s.fillrule === 'evenodd');
+        // Interior outline vertices over the flat end of the ridge (4 mm wide, 0.4 mm
+        // tip radius: the flat runs between x = -1.6 and 1.6 mm).
+        const pts = rings[0] ? rings[0].path.split('Z')[1].match(/-?[\d.]+(?:e-?\d+)?/g).map(Number) : [];
+        const tip = [];
+        for (let i = 0; i + 1 < pts.length; i += 2) if (Math.abs(pts[i]) < 1.61) tip.push(pts[i + 1]);
+        return { rings: rings.length, n: tip.length, lo: Math.min(...tip), hi: Math.max(...tip) };
+    });
+    check('the top ridge is drawn: its flat end is 2.5 mm above the bottom wall',
+        drawn.rings === 1 && drawn.n === 2 && Math.abs(drawn.lo - 2.5) < 1e-6 && Math.abs(drawn.hi - 2.5) < 1e-6, JSON.stringify(drawn));
+
+    await page.evaluate(() => {
+        document.getElementById('freq-start').value = '6 GHz';
+        document.getElementById('freq-stop').value = '10 GHz';
+        document.getElementById('freq-points').value = '5';
+    });
+    await page.click('#btn_solve');
+    try {
+        await page.waitForFunction(
+            () => document.getElementById('btn_solve').textContent.trim() === 'Solve',
+            { timeout: 180000 });
+    } catch {
+        check('ridged solve completed', false, 'timed out');
+    }
+    await page.waitForTimeout(1500);
+    const log = await page.evaluate(() => document.getElementById('console_out').textContent);
+    const cut = log.match(/Cutoff: (\d+\.\d+) GHz, single-mode up to (\d+\.\d+) GHz/);
+    // Plain guide with this fill: 5.30 GHz, single-mode to 10.6 GHz.
+    check('the results list the solved cutoffs, below and above the plain guide',
+        !!cut && +cut[1] > 2 && +cut[1] < 4.5 && +cut[2] > 8 && +cut[2] / +cut[1] > 2.3, cut ? cut[0] : log.slice(-400));
+    check('the estimate before the solve is marked as one', /cutoff about \d+\.\d+ GHz/.test(log));
+
+    await page.click('[data-tab="results"]');
+    await page.waitForTimeout(300);
+    await page.click('#copy-link-btn');
+    await page.waitForTimeout(300);
+    const url = await page.evaluate(() => window.__copiedURL || '');
+    await page.goto(url, { waitUntil: 'networkidle' });
+    await page.waitForTimeout(500);
+    const back = await page.evaluate(() => ({
+        ridge: document.getElementById('chk_wg_ridge').checked,
+        top: document.getElementById('chk_wg_ridge_top').checked,
+        bottom: document.getElementById('chk_wg_ridge_bottom').checked,
+        w: document.getElementById('inp_wg_ridge_w').value,
+        gap: document.getElementById('inp_wg_ridge_gap').value,
+        rt: document.getElementById('inp_wg_ridge_r_tip').value,
+        rb: document.getElementById('inp_wg_ridge_r_base').value,
+        params: document.getElementById('wg-ridge-params').style.display,
+    }));
+    check('link restores the ridge settings',
+        back.ridge && back.top && !back.bottom && parseFloat(back.w) === 4 && parseFloat(back.gap) === 2.5
+        && parseFloat(back.rt) === 0.4 && parseFloat(back.rb) === 0.6 && back.params === 'block', JSON.stringify(back));
+
+    // Another line type hides the option.
+    await page.selectOption('#tl_type', 'microstrip');
+    await page.waitForTimeout(200);
+    check('the ridge option is hidden for other line types',
+        await page.evaluate(() => document.getElementById('wg-ridge-block').style.display) === 'none');
+}
+
 check('no console errors', errors.length === 0, errors.join(' | '));
 await browser.close();
 done();
