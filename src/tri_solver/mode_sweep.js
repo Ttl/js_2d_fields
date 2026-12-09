@@ -275,9 +275,48 @@ export async function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, n
         if (passes(c) || !(c.res < HALF)) return false;
         return FLOOR * c.floor <= FLOOR_MAX;
     };
+    // Orthonormal vectors spanning the reduced coordinates of pairs, zero-padded to n.
+    // Each keeps the index of the pair it came from.
+    const orthonormal = (pairs, n) => {
+        const out = [];
+        pairs.forEach((c, src) => {
+            const re = new Float64Array(n), im = new Float64Array(n);
+            re.set(c.yRe); im.set(c.yIm);
+            let n0 = 0;
+            for (let j = 0; j < n; j++) n0 += re[j] * re[j] + im[j] * im[j];
+            for (let pass = 0; pass < 2; pass++) for (const u of out) {
+                let pr = 0, pi = 0;
+                for (let j = 0; j < n; j++) { pr += u.re[j] * re[j] + u.im[j] * im[j]; pi += u.re[j] * im[j] - u.im[j] * re[j]; }
+                for (let j = 0; j < n; j++) { re[j] -= pr * u.re[j] - pi * u.im[j]; im[j] -= pr * u.im[j] + pi * u.re[j]; }
+            }
+            let n1 = 0;
+            for (let j = 0; j < n; j++) n1 += re[j] * re[j] + im[j] * im[j];
+            if (!(n1 > 1e-12 * n0)) return;
+            const sc = 1 / Math.sqrt(n1);
+            for (let j = 0; j < n; j++) { re[j] *= sc; im[j] *= sc; }
+            out.push({ re, im, src });
+        });
+        return out;
+    };
+    // Whether y lies in the span, up to a remainder of the size the tolerance leaves:
+    // the index of the pair it is closest to, or -1.
+    const SPAN_REST = 1e-6;
+    const inSpan = (span, yRe, yIm) => {
+        let ny = 0, np = 0, best = -1, bestP = 0;
+        for (let j = 0; j < yRe.length; j++) ny += yRe[j] * yRe[j] + yIm[j] * yIm[j];
+        for (const u of span) {
+            let pr = 0, pi = 0;
+            for (let j = 0; j < yRe.length; j++) { pr += u.re[j] * yRe[j] + u.im[j] * yIm[j]; pi += u.re[j] * yIm[j] - u.im[j] * yRe[j]; }
+            const p2 = pr * pr + pi * pi;
+            np += p2;
+            if (p2 > bestP) { bestP = p2; best = u.src; }
+        }
+        return ny - np <= SPAN_REST * ny ? best : -1;
+    };
     const ax = new Float64Array(N), ay = new Float64Array(N), bx = new Float64Array(N), by = new Float64Array(N);
     // Reduced eigenpairs in the propagating window at one frequency, with residuals.
-    const evalPoint = i => {
+    // known: the modes this point held on a smaller basis.
+    const evalPoint = (i, known = null) => {
         const n = rp.n;
         if (!n) return [];
         const { k2, classEps, eHi } = setup(i);
@@ -286,10 +325,26 @@ export async function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, n
         const eig = ctx.helpers.denseGeneralizedEigen(n, r.aRe, r.aIm, r.bRe, r.bIm, [-0.5 * k2 * eHi, 0.05 * k2 * eHi]);
         let fem = null, sm = null;
         const out = [];
+        // Highest eps_eff first: the sweep keeps cap modes per point, and the pairs
+        // below the cap-th mode need no residual.
+        const order = [];
         for (let k = 0; k < eig.count; k++) {
+            const e = -eig.evalsRe[k] / k2;
+            if (e > eLo && e <= eHi) order.push(k);
+        }
+        order.sort((a, b) => eig.evalsRe[a] - eig.evalsRe[b]);
+        const span = known && known.length ? orthonormal(known, n) : null;
+        let modes = 0;
+        for (const k of order) {
+            if (modes >= cap) break;
             const g2Re = eig.evalsRe[k], g2Im = eig.evalsIm[k], e = -g2Re / k2;
-            if (!(e > eLo && e <= eHi)) continue;
             const yRe = eig.vecRe.slice(k * n, (k + 1) * n), yIm = eig.vecIm.slice(k * n, (k + 1) * n);
+            // A pair within the span of the modes this point already held is one of
+            // them on the grown basis.
+            if (span) {
+                const j = inSpan(span, yRe, yIm);
+                if (j >= 0) { out.push({ e, g2Re, g2Im, yRe, yIm, res: known[j].res, floor: known[j].floor }); modes++; continue; }
+            }
             // Most reduced pairs in the window are no modes at all: those are told
             // on the sampled rows, the rest get the full residual.
             sm ??= rp.sampled(k2, classEps);
@@ -321,6 +376,7 @@ export async function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, n
                 floor = 1.1e-16 * Math.sqrt(s2) / den;
             }
             out.push({ e, g2Re, g2Im, yRe, yIm, res, floor });
+            if (passes(out[out.length - 1])) modes++;
         }
         return out;
     };
@@ -330,6 +386,7 @@ export async function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, n
         : Math.max(0, ...ev.filter(halfHolds).map(c => c.res));
     const evs = new Array(nf).fill(null);
     const evN = new Array(nf).fill(0);   // basis size evs[i] was evaluated on
+    const knownAt = new Array(nf).fill(null);
     // Progress, a few times a second at most unless forced.
     let lastReport = 0;
     const report = force => {
@@ -346,7 +403,7 @@ export async function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, n
         for (;;) {
             for (const i of todo) {
                 if (await stop()) return false;
-                evs[i] = evalPoint(i); evN[i] = rp.n;
+                evs[i] = evalPoint(i, knownAt[i] || (evs[i] && evs[i].filter(passes))); evN[i] = rp.n; knownAt[i] = null;
                 report(false);
             }
             let worst = 0, at = -1;
@@ -429,7 +486,7 @@ export async function sweepPencil(ctx, dec, freqs, { classEpsAt, anchor, near, n
         while (!unresolved) {
             const stale = all.filter(i => evN[i] < rp.n && anchors.get(i) !== 2);
             if (!stale.length) break;
-            for (const i of stale) evs[i] = null;
+            for (const i of stale) { knownAt[i] = evs[i].filter(passes); evs[i] = null; }
             unresolved = !(await settle(all));
             if (stopped) return STOPPED;
         }
