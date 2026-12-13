@@ -1994,7 +1994,7 @@ export class TriBackend {
             // refineFrac of the triangles into about 4 each.
             const projTris = Math.round(mesh.nTris * (1 + 3 * refineFrac));
             if (shouldStop && shouldStop()) {
-                console.log('Adaptive refinement stopped by user');
+                s._log('Adaptive refinement stopped by user');
                 refineStats.stop = 'user';
                 break;
             }

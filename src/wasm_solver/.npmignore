@@ -1,0 +1,2 @@
+# Overrides the .gitignore of this directory for npm: the built WASM modules it
+# ignores are what the package ships (they are listed in "files" in package.json).

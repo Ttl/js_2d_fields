@@ -254,6 +254,9 @@ export function throwIfErrors(errors) {
 }
 
 export class FieldSolver2D {
+    // Progress notes of a solve. Set solver.log to redirect or silence them.
+    _log(msg) { (this.log || console.log)(msg); }
+
     constructor() {
         this.x = null;
         this.y = null;
@@ -3839,7 +3842,12 @@ export class FieldSolver2D {
             // solution error" checkbox): an unconditional `certify: undefined` would
             // shadow a certify set through tri_opts.
             if (options.certify !== undefined) triOpts.certify = options.certify;
-            const tri = await this._ensureTriBackend(options.onProgress, triOpts, options.shouldStop);
+            let last = null;
+            const onPass = (info) => { last = info; if (options.onProgress) options.onProgress(info); };
+            const tri = await this._ensureTriBackend(onPass, triOpts, options.shouldStop);
+            const rs = tri.refineStats || {};
+            this.adaptive_stats = { passes: last ? last.iteration : 0, max_passes: last ? last.max_iterations : null,
+                stop: rs.stop || null, energy_error: last ? last.energy_error : null, param_error: last ? last.param_error : null };
             return tri.solveAt(this.freq);
         }
 
@@ -3850,7 +3858,7 @@ export class FieldSolver2D {
         this._apply_causal_materials();
 
         if (this.sym_half) {
-            console.log('x=0 mirror symmetry detected: meshing right half only');
+            this._log('x=0 mirror symmetry detected: meshing right half only');
         }
 
         const {
@@ -3940,6 +3948,9 @@ export class FieldSolver2D {
         let converged_count = 0;
         let modeResults = null;
 
+        // How the loop ended: passes run, the stop reason (converged, budget, user,
+        // iterations) and the errors of the last pass.
+        const stats = this.adaptive_stats = { passes: 0, max_passes: max_iters, stop: 'iterations', energy_error: null, param_error: null };
         for (let it = 0; it < max_iters; it++) {
             // Solve all modes. Refinement and its convergence gate need the fields,
             // C, C0 and Z0 only: the losses, with the DC trace solve and the ground
@@ -3992,6 +4003,7 @@ export class FieldSolver2D {
                 prevZ0[modeName] = Z0;
             }
 
+            stats.passes = it + 1; stats.energy_error = max_energy_err; stats.param_error = max_param_err;
             // Call progress callback
             if (onProgress) {
                 onProgress({
@@ -4031,7 +4043,8 @@ export class FieldSolver2D {
                             }
                         }
                         if (!certify || !cert || cert.pass) {
-                            console.log(`Converged after ${it + 1} passes`);
+                            this._log(`Converged after ${it + 1} passes`);
+                            stats.stop = 'converged';
                             break;
                         }
                         // gate was optimistic, keep refining and hold off the next
@@ -4047,13 +4060,15 @@ export class FieldSolver2D {
 
             // Node budget check
             if (this.x.length * this.y.length > max_nodes) {
-                console.log("Node budget reached");
+                this._log("Node budget reached");
+                stats.stop = 'budget';
                 break;
             }
 
             // Check if stop was requested
             if (shouldStop && shouldStop()) {
-                console.log("Adaptive solve stopped by user");
+                this._log("Adaptive solve stopped by user");
+                stats.stop = 'user';
                 break;
             }
 

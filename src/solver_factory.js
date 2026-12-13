@@ -30,7 +30,7 @@ function solverModeConfig(mode) {
 }
 
 const STRIPLINE_TYPES = new Set(['stripline', 'diff_stripline']);
-const DIFFERENTIAL_TYPES = new Set(['diff_microstrip', 'diff_stripline', 'diff_gcpw']);
+export const DIFFERENTIAL_TYPES = new Set(['diff_microstrip', 'diff_stripline', 'diff_gcpw']);
 
 function addCommonOptions(options, p) {
     // Solder mask
@@ -118,6 +118,10 @@ export function platingOptions(p, extra = null) {
 // tab builds its own independent solver with it, the worker builds its
 // solve-side solver with it.
 //
+// Two optional groups reach what the flat keys do not, for scripts: `solver_options`
+// is spread over the constructor options (gnd_thickness, symmetry, boundaries, ...),
+// `tri_opts` over the full-wave backend options.
+//
 // Returns the solver, or null if the parameters are invalid. `onError` receives
 // the validation message, the caller decides where it goes (the app logs it,
 // the worker forwards it), because this module cannot reach the DOM.
@@ -137,6 +141,7 @@ export function buildSolverFromParams(p, onError = null) {
                 ny: p.ny,
                 rq: p.rq,
                 thick_plating: !!p.plating_thick_corners,
+                ...p.solver_options,
             });
         } else if (p.tl_type === 'coax') {
             // Full-wave only. CoaxSolver throws on any other backend. addCommonOptions is
@@ -156,6 +161,7 @@ export function buildSolverFromParams(p, onError = null) {
                                              outer: p.coax_plating_outer }),
                 freq: p.freq,
                 mesh_backend: 'triangular',
+                ...p.solver_options,
             });
         } else if (p.tl_type === 'rect_waveguide') {
             // Full-wave only. No TEM mode for the quasi-static Laplace solve to
@@ -180,6 +186,7 @@ export function buildSolverFromParams(p, onError = null) {
                 plating: platingOptions(p),
                 freq: p.freq,
                 mesh_backend: 'triangular',
+                ...p.solver_options,
             });
         } else if (p.tl_type === 'broadside_stripline') {
             const options = {
@@ -211,7 +218,7 @@ export function buildSolverFromParams(p, onError = null) {
             }
             const plating = platingOptions(p);
             if (plating) options.plating = plating;
-            solver = new BroadsideStriplineSolver(options);
+            solver = new BroadsideStriplineSolver({ ...options, ...p.solver_options });
         } else {
             // Microstrip, stripline and GCPW families, single or differential. All take
             // the solder mask, top dielectric, ground cutout, enclosure and plating.
@@ -243,7 +250,7 @@ export function buildSolverFromParams(p, onError = null) {
                 options.use_vias = true;
             }
             addCommonOptions(options, p);
-            solver = new MicrostripSolver(options);
+            solver = new MicrostripSolver({ ...options, ...p.solver_options });
         }
 
         // Store causal materials option on solver
@@ -259,7 +266,7 @@ export function buildSolverFromParams(p, onError = null) {
             //   'fullwave_mqs'  = triangular full-wave, MQS volume loss (most accurate)
             const cfg = solverModeConfig(backend);
             solver.mesh_backend = cfg.mesh_backend;
-            solver.tri_opts = cfg.tri_opts;
+            solver.tri_opts = p.tri_opts ? { ...cfg.tri_opts, ...p.tri_opts } : cfg.tri_opts;
         }
     } catch (error) {
         // Log validation errors to the console
@@ -270,3 +277,15 @@ export function buildSolverFromParams(p, onError = null) {
     return solver;
 }
 
+
+// Checks of the flat parameters that the solver classes do not make themselves.
+export function validateParams(p) {
+    if (p.sigma < 1e4) throw new Error('Signal line conductivity is too low to be considered a conductor.');
+    if (p.rq < 0) throw new Error('Surface roughness cannot be negative.');
+    if (p.use_plating) {
+        if (p.plating_sigma < 1e4) throw new Error('Plating conductivity is too low to be considered a conductor.');
+        if (p.plating_t < 0) throw new Error('Plating thickness must be non-negative.');
+        if (p.plating_rq < 0) throw new Error('Plating roughness cannot be negative.');
+        if (p.plating_rq_iface < 0) throw new Error('Plating interface roughness cannot be negative.');
+    }
+}

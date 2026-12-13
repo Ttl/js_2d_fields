@@ -174,3 +174,9 @@ function fmtHz(f) {
 }
 
 export { channelTableFromRows, makeRLGCEvaluator, checkCoverage, channelLowFreq, fmtHz, PAIR_KEYS, SE_KEYS };
+
+// Log-spaced frequencies, `perDecade` per decade, from a to b inclusive.
+export function logGrid(a, b, perDecade) {
+    const n = Math.max(2, Math.ceil(Math.log10(b / a) * perDecade) + 1);
+    return Array.from({ length: n }, (_, i) => i === n - 1 ? b : a * Math.pow(b / a, i / (n - 1)));
+}

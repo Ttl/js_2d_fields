@@ -35,3 +35,6 @@ npm-debug.log*
 *.tmp
 *.tmp.json
 .cache/
+
+# Example output
+examples/out/

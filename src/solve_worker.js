@@ -38,9 +38,9 @@
 // callbacks poll when that job is the running one. A job still queued behind another
 // (a plot) starts stopped. The worker only sees the message between WASM calls.
 
-import { buildSolverFromParams } from './solver_factory.js';
+import { buildSolverFromParams, validateParams } from './solver_factory.js';
 import { InterpolatingSweep, createInterpolatingSweep } from './interpolating_sweep.js';
-import { channelLowFreq } from './eye/channel_grid.js';
+import { channelLowFreq, logGrid } from './eye/channel_grid.js';
 import { hasConductiveDielectric } from './conductive_dielectric.js';
 
 let stopRequested = false;
@@ -158,17 +158,6 @@ const EST_SWEEP_POINTS = 30;
 const MESH_PASS_COST = 0.5;
 const MESH_FRACTION = (EST_MESH_PASSES * MESH_PASS_COST) /
     (EST_MESH_PASSES * MESH_PASS_COST + EST_SWEEP_POINTS);
-
-function validateParams(p) {
-    if (p.sigma < 1e4) throw new Error('Signal line conductivity is too low to be considered a conductor.');
-    if (p.rq < 0) throw new Error('Surface roughness cannot be negative.');
-    if (p.use_plating) {
-        if (p.plating_sigma < 1e4) throw new Error('Plating conductivity is too low to be considered a conductor.');
-        if (p.plating_t < 0) throw new Error('Plating thickness must be non-negative.');
-        if (p.plating_rq < 0) throw new Error('Plating roughness cannot be negative.');
-        if (p.plating_rq_iface < 0) throw new Error('Plating interface roughness cannot be negative.');
-    }
-}
 
 // Adaptive mesh solve with the app settings.
 function adaptiveSolve(solver, p, onProgress) {
@@ -435,12 +424,6 @@ function jobSetZ0Definition({ def }) {
 }
 
 // Eye channel
-
-// Log-spaced frequencies, `perDecade` per decade, from a to b inclusive.
-function logGrid(a, b, perDecade) {
-    const n = Math.max(2, Math.ceil(Math.log10(b / a) * perDecade) + 1);
-    return Array.from({ length: n }, (_, i) => i === n - 1 ? b : a * Math.pow(b / a, i / (n - 1)));
-}
 
 const EYE_TABLE_PER_DECADE = 40;
 

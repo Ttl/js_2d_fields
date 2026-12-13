@@ -53,6 +53,8 @@ const TIERS = {
         { file: 'tests/test_dc_inductance.js', cost: 1 },
         { file: 'tests/test_eye_transient.mjs', cost: 1 },
         { file: 'tests/test_stat_eye.mjs', cost: 14 },
+        { file: 'tests/test_api.mjs', cost: 30 },
+        { file: 'tests/test_pack.mjs', cost: 25 },
     ],
     slow: [
         { file: 'tests/test_fullwave_correctness.js', cost: 98 },
