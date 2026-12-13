@@ -3,7 +3,7 @@
 // A line keeps its adaptive mesh solve. The top frequency of a call sizes the mesh, so
 // calls at or below it reuse the solve and a higher one solves again.
 import { buildSolverFromParams, validateParams } from '../solver_factory.js';
-import { InterpolatingSweep } from '../interpolating_sweep.js';
+import { runFrequencySweep } from './run_sweep.js';
 import { sparamsForPoint, computeSParamsDiffAuto } from '../sparameters.js';
 import { generateS2P, generateS4P } from '../snp_export.js';
 import { resolveLineParams, checkKeys } from './defaults.js';
@@ -153,34 +153,13 @@ export function createLine(params = {}, settings = {}) {
             const wantDc = !!o.dc || (o.frequencies || []).includes(0);
             if (wantDc && solver.allow_dc === false)
                 throw new Error(solver.dc_block_reason || 'This line type does not propagate at DC.');
-            const rows = [], warnings = [...(cached.warnings || [])];
-            let solves = 0;
-            if (wantDc) {
-                const dc = await solver.computeAtFrequency(0, cached);
-                warnings.push(...(dc.warnings || []));
-                rows.push({ freq: 0, result: dc });
-                solves++;
-            }
-            const interpolate = (o.interpolate ?? true) && solver.allow_interp_sweep !== false && freqs.length > 1 && fMax > fMin;
-            if (interpolate) {
-                const sw = new InterpolatingSweep(solver, cached, { tolerance: o.tolerance ?? 0.005 });
-                solves += await sw.run(fMin, fMax, { shouldStop,
-                    onProgress: (i) => { if (settings.onProgress) settings.onProgress({ stage: 'sweep', ...i }); } });
-                checkAbort();
-                rows.push(...sw.buildResults(freqs));
-                warnings.push(...(sw.warnings || []));
-            } else {
-                for (const f of freqs) {
-                    checkAbort();
-                    const r = await solver.computeAtFrequency(f, cached);
-                    warnings.push(...(r.warnings || []));
-                    rows.push({ freq: f, result: r });
-                    solves++;
-                    if (settings.onProgress) settings.onProgress({ stage: 'sweep', totalSamples: solves });
-                    await new Promise(res => setTimeout(res, 0));
-                }
-            }
-            rows.sort((a, b) => a.freq - b.freq);
+            const sw = await runFrequencySweep(solver, cached, wantDc ? [0, ...freqs] : freqs, {
+                interpolate: o.interpolate ?? true, tolerance: o.tolerance ?? 0.005, shouldStop,
+                onInterp: (i) => { if (settings.onProgress) settings.onProgress({ stage: 'sweep', ...i }); },
+                onPoint: (row, i, rows) => { if (settings.onProgress) settings.onProgress({ stage: 'sweep', totalSamples: rows.length }); },
+            });
+            checkAbort();
+            const rows = sw.rows, solves = sw.solves, warnings = [...(cached.warnings || []), ...sw.warnings];
             return makeSweep(rows, solves, info, report(warnings));
         },
 
@@ -203,7 +182,7 @@ export function createLine(params = {}, settings = {}) {
                     E: pf.fieldMesh && pf.fieldMesh[i] ? { tris: pf.fieldMesh[i].tris, mag: pf.fieldMesh[i].E } : null,
                     grid: { x: pf.x, y: pf.y, V: pf.V[i], Ex: pf.Ex[i], Ey: pf.Ey[i], ExIm: pf.ExIm && pf.ExIm[i], EyIm: pf.EyIm && pf.EyIm[i] },
                     J: (pf.currentJ && pf.currentJ[i]) || [],
-                    K: (pf.surfaceK && pf.surfaceK[i]) || [],
+                    K: (pf.surfaceK && pf.surfaceK[i]) || null,
                     currentMesh: (pf.currentMesh && pf.currentMesh[i]) || null,
                 })),
             };
@@ -218,6 +197,7 @@ export function createLine(params = {}, settings = {}) {
             const all = r.modes;
             return { ...r, modes: all.filter(m => o.all || m.status === 'propagating' || m.status === 'continuum'),
                 warnings: report(r.warnings),
+                freq, geometry: geometryOf(solver),
                 domain: solver._modesBackend ? solver._modesBackend.domain : null,
                 field: (idx) => solver.getModeField(all.findIndex(m => m.idx === idx)) };
         },

@@ -1,12 +1,13 @@
-// Predefined solver classes, used directly.
+// Solver classes, used directly.
 //
-// The classes are the low-level interface: one class per line family, constructed
-// from SI geometry and materials. A solve is two steps:
+// createLine (example 01) is the normal way to define a line. The classes under it are
+// the low-level interface, for scripts that need control over each step: one class per
+// line family, constructed from SI geometry and materials. A solve is two steps:
 //   solve_adaptive()         refines the mesh at the solver's frequency (set it to the
 //                            highest frequency of interest) and returns that solve
 //   computeAtFrequency(f, r) line parameters at another frequency on the same mesh
 //
-// Run: node examples/01_predefined_classes.mjs
+// Run: node examples/11_solver_classes.mjs
 
 import { MicrostripSolver, GroundedCPWSolver2D, CoaxSolver, computeSParamsSingleEnded } from 'js-2d-fields';
 
@@ -27,7 +28,6 @@ const ms = new MicrostripSolver({
 // Frequency-dependent permittivity (Djordjevic-Sarkar), referenced to 1 GHz.
 ms.use_causal_materials = true;
 
-ms.ensure_mesh();
 const mesh = await ms.solve_adaptive({ energy_tol: 0.01, certify: true });
 const cert = ms.certification;
 console.log(`Microstrip mesh: ${ms.x.length} x ${ms.y.length} nodes, ` +
@@ -64,7 +64,6 @@ const cpw = new GroundedCPWSolver2D({
     sigma_cond: 5.8e7,
     freq: fMax,
 });
-cpw.ensure_mesh();
 const cpwResult = await cpw.solve_adaptive({ energy_tol: 0.01 });
 console.log(`Differential GCPW at ${fMax / 1e9} GHz: Z_diff ${cpwResult.Z_diff.toFixed(2)} ohm, ` +
     `Z_common ${cpwResult.Z_common.toFixed(2)} ohm`);
@@ -85,7 +84,6 @@ const coax = new CoaxSolver({
     sigma_cond: 5.8e7,
     freq: fMax,
 });
-coax.ensure_mesh();
 const coaxResult = await coax.solve_adaptive({ energy_tol: 0.01 });
 const cm = coaxResult.modes[0];
 const analytic = 59.96 / Math.sqrt(2.1) * Math.log(2.98 / 0.91);

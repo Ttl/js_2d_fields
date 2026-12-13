@@ -12,8 +12,15 @@
 // Run: node examples/08_pcie_stat_eye.mjs
 
 import fs from 'fs';
+import { plotEye, plotStatEye } from 'js-2d-fields/render';
 import { createLine, linkPreset } from 'js-2d-fields';
-import { canvas, drawGrid, drawContour, drawLine, writePng, writeCsv, scale, COLORMAPS } from './lib/png.mjs';
+
+// Columns { name: array, ... } of one length as a CSV file.
+function writeCsv(file, columns) {
+    const names = Object.keys(columns);
+    const rows = Array.from(columns[names[0]], (_, i) => names.map(k => columns[k][i]).join(','));
+    fs.writeFileSync(file, [names.join(','), ...rows].join('\n') + '\n');
+}
 
 const out = new URL('./out/pcie/', import.meta.url).pathname;
 fs.mkdirSync(out, { recursive: true });
@@ -60,7 +67,7 @@ const r = await link.pattern({
 });
 
 console.log(`PCIe 32 GT/s over ${link.length * 1e3} mm, line model to ${(r.fTop / 1e9).toFixed(0)} GHz:`);
-for (const m of r.metrics) console.log(`  ${m.label}: ${m.value}`);
+for (const m of r.metrics) console.log(`  ${m.label}: ${m.text}`);
 for (const w of r.warnings) console.log(`  warning: ${w}`);
 
 // ---------------------------------------------------------------- numbers
@@ -83,17 +90,11 @@ if (se.mask) {
 // and voltage (y). density[row][column] is log10 of the probability, null where it is
 // zero; logBer[row][column] is log10 of the BER of a decision at that time and level.
 const { x, y, density, logBer } = se.plot;
-const lt = Math.log10(se.ber);
-const c = canvas({ x0: 0, x1: 2, y0: y[0], y1: y[y.length - 1], width: 1000, height: 640, background: [10, 14, 32] });
-drawGrid(c, x, y, density, { colormap: COLORMAPS.eye, norm: scale({ min: lt - 4, max: 0 }) });
-// BER contours every three decades, the target BER in white.
-for (let e = -3; e > lt + 1e-9; e -= 3) drawContour(c, x, y, logBer, e, [159, 183, 217]);
-drawContour(c, x, y, logBer, lt, [255, 255, 255]);
-// Eye height at the sample point and eye width at the threshold.
+// plotStatEye draws the density with BER contours every three decades (the target BER
+// in white), the eye height at the sample point and the eye width at the threshold.
+plotStatEye(r).save(out + 'stat_eye.png');
+plotStatEye(r).save(out + 'stat_eye.html');
 const xs = 1 - se.centre;
-if (se.height > 0) drawLine(c, xs, se.sampleBottom, xs, se.sampleTop, [74, 222, 128]);
-if (se.width > 0) drawLine(c, xs + se.widthLeft, se.thr, xs + se.widthRight, se.thr, [74, 222, 128]);
-writePng(out + 'stat_eye.png', c);
 
 // ---------------------------------------------------------------- bathtub curves
 
@@ -125,15 +126,7 @@ for (const e of [-6, -9, -12, -15]) {
 // The eye of the simulated bits after the receiver equalizer: a histogram of the
 // PRBS15 waveform folded over 2 UI. It shows the 32767 simulated bits with one draw of
 // the jitter, the statistical eye the tails beyond them.
-const hist = r.eyeHist;
-const img = canvas({ x0: 0, x1: hist.tBins, y0: 0, y1: hist.vBins, width: 1000, height: 640, background: [10, 14, 32] });
-let peak = 0;
-for (const v of hist.counts) peak = Math.max(peak, v);
-const rows = Array.from({ length: hist.vBins }, (_, j) =>
-    Array.from({ length: hist.tBins }, (_, i) => { const v = hist.counts[j * hist.tBins + i]; return v > 0 ? Math.log10(v / peak) : null; }));
-drawGrid(img, Array.from({ length: hist.tBins }, (_, i) => i + 0.5), Array.from({ length: hist.vBins }, (_, j) => j + 0.5), rows,
-    { colormap: COLORMAPS.eye, norm: scale({ min: -3, max: 0 }) });
-writePng(out + 'eye.png', img);
+plotEye(r).save(out + 'eye.png');
 
 // The first bits of the waveform at the receiver.
 writeCsv(out + 'waveform.csv', { time_s: r.t, rx_diff: r.traces.rxDiff, tx_diff: r.traces.txDiff });

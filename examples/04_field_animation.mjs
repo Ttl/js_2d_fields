@@ -1,9 +1,11 @@
 // Animation of the electric field and the current density over frequency.
 //
-// A microstrip on a drawn ground plane, solved with the full-wave solver. One mesh
-// solve at the top frequency, then the fields at each frame frequency on that mesh:
-// the electric field of the propagating mode and the current density inside the metal,
-// from the uniform DC distribution to the skin layer.
+// A microstrip on 0.254 mm alumina with a drawn ground plane, solved with the full-wave
+// solver to 110 GHz. One mesh solve at the top frequency, then the fields at each frame
+// frequency on that mesh. The substrate is a quarter of a wavelength thick at the top,
+// so the field of the propagating mode visibly leaves the air and gathers in the
+// substrate (eps_eff 6.3 at 1 GHz, 8.1 at 110 GHz), and the current density in the
+// metal goes from the uniform DC distribution to the skin layer.
 //
 // Writes PNG frames with the render module. Encode them with ffmpeg, for example:
 //   ffmpeg -framerate 24 -i examples/out/fields/e_%04d.png -pix_fmt yuv420p e_field.mp4
@@ -18,16 +20,16 @@ import { plotField, plotCurrent } from 'js-2d-fields/render';
 const out = new URL('./out/fields/', import.meta.url).pathname;
 fs.mkdirSync(out, { recursive: true });
 
-const w = 280e-6, h = 127e-6, t = 35e-6;
+const w = 240e-6, h = 254e-6, t = 35e-6;
 const line = createLine({
     type: 'custom',
     backend: 'fullwave',
     // The ground is a drawn conductor, so its return current is solved and plotted too.
     geometry: `
         units um
-        w = ${w * 1e6}; h = ${h * 1e6}; t = ${t * 1e6}; tg = 35; wg = 4000
+        w = ${w * 1e6}; h = ${h * 1e6}; t = ${t * 1e6}; tg = 35; wg = 5000
         bounds open open open open
-        diel  x=-wg/2  y=0    w=wg  h=h   er=3.3  tand=0.002
+        diel  x=-wg/2  y=0    w=wg  h=h   er=9.8  tand=0.0002
         gnd   x=-wg/2  y=-tg  w=wg  h=tg
         sig+  x=-w/2   y=h    w=w   h=t
     `,
@@ -35,15 +37,15 @@ const line = createLine({
 
 // FRAMES=12 gives a quick preview.
 const frames = +(process.env.FRAMES || 120);
-const freqs = logspace(1e6, 40e9, frames);
+const freqs = logspace(1e6, 110e9, frames);
 
 // The mesh solve at the top frequency sizes the mesh for every frame below it.
 await line.solve(freqs[frames - 1]);
 
 // Views (m): the field around the trace, and the right half of the trace with the
-// ground under it. The skin depth is 0.33 um at 40 GHz, 0.19 um per pixel in this view.
-const eView = { x0: -0.62e-3, x1: 0.62e-3, y0: -0.07e-3, y1: 0.55e-3 };
-const jView = { x0: 0.02e-3, x1: 0.2e-3, y0: -0.045e-3, y1: 0.175e-3 };
+// ground under it. The skin depth is 0.2 um at 110 GHz, 0.4 um per pixel in this view.
+const eView = { x0: -1.24e-3, x1: 1.24e-3, y0: -0.14e-3, y1: 1.1e-3 };
+const jView = { x0: 0, x1: 0.28e-3, y0: -0.045e-3, y1: 0.3e-3 };
 
 // Fixed color scales over the whole animation: |E| in dB below the top of the scale of
 // the first frame drawn (the highest frequency), |J| against the uniform DC current

@@ -22,6 +22,24 @@ Try it online: https://hforsten.com/field_solver.html
 1. Build (or obtain) the WASM solver binaries (see below). They are not checked into git.
 2. Serve the project: `npm run serve` (or `node serve.mjs [port] [dir]`) in the project root, then open http://localhost:8000/src/field_solver.html.
 
+### Use from scripts
+
+The solver is also a Node library (Node 18 or later, WASM solvers prebuilt in
+the package):
+
+```bash
+npm install js-2d-fields
+```
+
+See [docs/package.md](https://github.com/Ttl/js_2d_fields/blob/master/docs/package.md) and
+the scripts in [examples/](https://github.com/Ttl/js_2d_fields/tree/master/examples).
+
+```js
+import { createLine } from 'js-2d-fields';
+const r = await createLine({ type: 'microstrip', w: 0.35e-3, h: 0.21e-3, t: 35e-6, er: 4.4 }).solve(1e9);
+console.log(r.modes[0].Z0);
+```
+
 ### Validity
 
 - Designed for microstrip, stripline, and coplanar waveguide structures commonly used in PCB RF and high-speed digital designs.

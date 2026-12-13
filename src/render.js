@@ -4,8 +4,8 @@
 // A Figure is a list of layers over a window of the cross-section (m, equal scale on
 // both axes): raster images (fields), filled polygons (conductors, dielectrics), lines
 // (mesh edges, outlines), with axes, a title and a color bar. The SVG output keeps the
-// shapes and text as vectors and embeds field images; the PNG output rasterizes
-// everything, text with a built-in 5x7 font. The same figure also exports as a Plotly
+// shapes and text as vectors and embeds field images; the PNG output is that SVG
+// rendered by resvg (Node). The same figure also exports as a Plotly
 // figure ({ data, layout }) and as a standalone HTML page that shows it with Plotly,
 // for an interactive plot (zoom, pan) in a browser.
 //
@@ -14,15 +14,21 @@
 //   plotField(fields, { quantity: 'E' }).save('e.png')
 //   plotCurrent(fields).save('j.png')
 //   plotMesh(geometry, mesh).save('mesh.svg')
+//   plotMode(modes, modes.modes[0].idx).save('mode.png')
+//   plotEye(patternResult).save('eye.png'), plotStatEye(patternResult).save('stat_eye.png')
 
 import { CONDUCTOR_COLOR, dielectricRGB, hexToRGB } from './body_colors.js';
 import { isPolyShape, visibleLoops } from './shapes.js';
 
-// zlib in Node. Elsewhere the PNG is written with stored (uncompressed) blocks.
-let zlib = null, fs = null;
+// Node only: zlib (elsewhere embedded images are written with stored blocks), file
+// output, and the SVG renderer with the fonts of the PNG output.
+let zlib = null, fs = null, Resvg = null, FONT_FILES = [];
 try {
     zlib = await import('node:zlib');
     fs = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    FONT_FILES = ['DejaVuSans.ttf', 'DejaVuSans-Bold.ttf'].map(f => fileURLToPath(new URL(`./fonts/${f}`, import.meta.url)));
+    ({ Resvg } = await import('@resvg/resvg-js'));
 } catch { /* browser */ }
 
 // ---------------------------------------------------------------- color maps
@@ -35,10 +41,11 @@ const MAPS = {
     eye: stops(['#1d2f6f', '#2c7fb8', '#f2c14e', '#ffffff']),
 };
 
-// Color [r, g, b] of u in 0..1 on a named map (or an array of '#rrggbb' stops).
+// Color [r, g, b] of u (clamped to 0..1) on a named map (or an array of '#rrggbb' stops).
 export function colorAt(map, u) {
     const s = Array.isArray(map) ? (map._rgb ??= stops(map)) : MAPS[map] || MAPS.viridis;
-    const t = Math.min(1, Math.max(0, u)) * (s.length - 1);
+    // A value that is not a number takes the bottom of the map.
+    const t = (u > 0 ? Math.min(1, u) : 0) * (s.length - 1);
     const i = Math.min(s.length - 2, Math.floor(t)), f = t - i;
     return [0, 1, 2].map(k => Math.round(s[i][k] + f * (s[i + 1][k] - s[i][k])));
 }
@@ -134,8 +141,8 @@ const CRC = (() => {
     return t;
 })();
 
-function deflate(raw) {
-    if (zlib) return new Uint8Array(zlib.deflateSync(raw));
+function deflate(raw, stored = false) {
+    if (zlib && !stored) return new Uint8Array(zlib.deflateSync(raw));
     // Stored blocks of at most 65535 bytes in a zlib stream.
     const nb = Math.ceil(raw.length / 65535) || 1;
     const out = new Uint8Array(2 + raw.length + 5 * nb + 4);
@@ -153,7 +160,8 @@ function deflate(raw) {
 }
 
 // PNG file bytes of w x h pixels with `channels` (3: RGB, 4: RGBA) bytes each.
-export function encodePng(px, w, h, channels = 3) {
+// stored: write uncompressed blocks, as is done where zlib is missing.
+export function encodePng(px, w, h, channels = 3, { stored = false } = {}) {
     const raw = new Uint8Array((channels * w + 1) * h);
     for (let j = 0; j < h; j++) raw.set(px.subarray(channels * w * j, channels * w * (j + 1)), (channels * w + 1) * j + 1);
     const chunk = (type, data) => {
@@ -169,7 +177,7 @@ export function encodePng(px, w, h, channels = 3) {
     const head = new Uint8Array(13), dv = new DataView(head.buffer);
     dv.setUint32(0, w); dv.setUint32(4, h);
     head.set([8, channels === 4 ? 6 : 2, 0, 0, 0], 8);
-    const parts = [Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10), chunk('IHDR', head), chunk('IDAT', deflate(raw)), chunk('IEND', new Uint8Array(0))];
+    const parts = [Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10), chunk('IHDR', head), chunk('IDAT', deflate(raw, stored)), chunk('IEND', new Uint8Array(0))];
     const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
     let o = 0;
     for (const p of parts) { out.set(p, o); o += p.length; }
@@ -181,142 +189,6 @@ function base64(bytes) {
     let s = '';
     for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     return btoa(s);
-}
-
-// ---------------------------------------------------------------- bitmap font
-
-// 5x7 glyphs, one number per row, bit 4 the left column.
-const FONT = {
-    ' ': [0, 0, 0, 0, 0, 0, 0],
-    0: [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e], 1: [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e], 2: [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
-    3: [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e], 4: [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02], 5: [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
-    6: [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e], 7: [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], 8: [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-    9: [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
-    A: [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11], B: [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e], C: [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
-    D: [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c], E: [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f], F: [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
-    G: [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f], H: [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11], I: [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-    J: [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c], K: [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11], L: [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
-    M: [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11], N: [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11], O: [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-    P: [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10], Q: [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d], R: [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
-    S: [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e], T: [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], U: [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-    V: [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04], W: [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a], X: [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
-    Y: [0x11, 0x11, 0x11, 0x0a, 0x04, 0x04, 0x04], Z: [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
-    a: [0, 0, 0x0e, 0x01, 0x0f, 0x11, 0x0f], b: [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1e], c: [0, 0, 0x0e, 0x10, 0x10, 0x11, 0x0e],
-    d: [0x01, 0x01, 0x0d, 0x13, 0x11, 0x11, 0x0f], e: [0, 0, 0x0e, 0x11, 0x1f, 0x10, 0x0e], f: [0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x08],
-    g: [0, 0, 0x0f, 0x11, 0x0f, 0x01, 0x0e], h: [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11], i: [0x04, 0, 0x0c, 0x04, 0x04, 0x04, 0x0e],
-    j: [0x02, 0, 0x06, 0x02, 0x02, 0x12, 0x0c], k: [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12], l: [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-    m: [0, 0, 0x1a, 0x15, 0x15, 0x11, 0x11], n: [0, 0, 0x16, 0x19, 0x11, 0x11, 0x11], o: [0, 0, 0x0e, 0x11, 0x11, 0x11, 0x0e],
-    p: [0, 0, 0x1e, 0x11, 0x1e, 0x10, 0x10], q: [0, 0, 0x0d, 0x13, 0x0f, 0x01, 0x01], r: [0, 0, 0x16, 0x19, 0x10, 0x10, 0x10],
-    s: [0, 0, 0x0e, 0x10, 0x0e, 0x01, 0x1e], t: [0x08, 0x08, 0x1c, 0x08, 0x08, 0x09, 0x06], u: [0, 0, 0x11, 0x11, 0x11, 0x13, 0x0d],
-    v: [0, 0, 0x11, 0x11, 0x11, 0x0a, 0x04], w: [0, 0, 0x11, 0x11, 0x15, 0x15, 0x0a], x: [0, 0, 0x11, 0x0a, 0x04, 0x0a, 0x11],
-    y: [0, 0, 0x11, 0x11, 0x0f, 0x01, 0x0e], z: [0, 0, 0x1f, 0x02, 0x04, 0x08, 0x1f],
-    '.': [0, 0, 0, 0, 0, 0x0c, 0x0c], ',': [0, 0, 0, 0, 0x0c, 0x04, 0x08], '-': [0, 0, 0, 0x1f, 0, 0, 0], '+': [0, 0x04, 0x04, 0x1f, 0x04, 0x04, 0],
-    '/': [0, 0x01, 0x02, 0x04, 0x08, 0x10, 0], '(': [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02], ')': [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-    '=': [0, 0, 0x1f, 0, 0x1f, 0, 0], '%': [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03], '|': [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-    ':': [0, 0x0c, 0x0c, 0, 0x0c, 0x0c, 0], '<': [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02], '>': [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-    _: [0, 0, 0, 0, 0, 0, 0x1f], '^': [0x04, 0x0a, 0x11, 0, 0, 0, 0], '*': [0, 0x04, 0x15, 0x0e, 0x15, 0x04, 0],
-    '#': [0x0a, 0x0a, 0x1f, 0x0a, 0x1f, 0x0a, 0x0a], "'": [0x04, 0x04, 0x08, 0, 0, 0, 0], '[': [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
-    ']': [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e], '~': [0, 0, 0x08, 0x15, 0x02, 0, 0], '?': [0x0e, 0x11, 0x01, 0x02, 0x04, 0, 0x04],
-};
-// Characters the font lacks, in ASCII.
-const ASCII = { 'µ': 'u', 'μ': 'u', 'Ω': 'ohm', 'ε': 'eps', 'δ': 'delta', 'σ': 'sigma', '°': 'deg', '−': '-', '²': '^2' };
-const ascii = (s) => String(s).replace(/[^\x20-\x7e]/g, ch => ASCII[ch] ?? '?');
-
-// ---------------------------------------------------------------- canvas (PNG output)
-
-// RGB pixels with alpha blending, anti-aliased polygon fill and bitmap text.
-class Canvas {
-    constructor(w, h, bg) {
-        this.w = w; this.h = h;
-        this.px = new Uint8Array(3 * w * h);
-        for (let i = 0; i < w * h; i++) this.px.set(bg, 3 * i);
-    }
-    blend(i, j, c, a) {
-        if (i < 0 || j < 0 || i >= this.w || j >= this.h || a <= 0) return;
-        const k = 3 * (j * this.w + i);
-        if (a >= 1) { this.px[k] = c[0]; this.px[k + 1] = c[1]; this.px[k + 2] = c[2]; return; }
-        for (let q = 0; q < 3; q++) this.px[k + q] = Math.round(this.px[k + q] + (c[q] - this.px[k + q]) * a);
-    }
-    // Even-odd fill of loops [[x, y, x, y, ...], ...] in pixel coordinates, 4 sub-rows per
-    // row with exact horizontal coverage. clip: { x0, y0, x1, y1 }.
-    fill(loops, color, alpha = 1, clip = null) {
-        const cx0 = clip ? clip.x0 : 0, cx1 = clip ? clip.x1 : this.w, cy0 = clip ? clip.y0 : 0, cy1 = clip ? clip.y1 : this.h;
-        let ymin = Infinity, ymax = -Infinity;
-        for (const p of loops) for (let k = 1; k < p.length; k += 2) { ymin = Math.min(ymin, p[k]); ymax = Math.max(ymax, p[k]); }
-        const j0 = Math.max(Math.floor(cy0), Math.floor(ymin)), j1 = Math.min(Math.ceil(cy1) - 1, Math.ceil(ymax));
-        const SUB = 4, cov = new Float32Array(this.w + 2), xs = [];
-        for (let j = j0; j <= j1; j++) {
-            cov.fill(0);
-            let any = false;
-            for (let s = 0; s < SUB; s++) {
-                const y = j + (s + 0.5) / SUB;
-                if (y < cy0 || y > cy1) continue;
-                xs.length = 0;
-                for (const p of loops) {
-                    const n = p.length >> 1;
-                    for (let k = 0; k < n; k++) {
-                        const ax = p[2 * k], ay = p[2 * k + 1], bx = p[2 * ((k + 1) % n)], by = p[2 * ((k + 1) % n) + 1];
-                        if ((ay <= y) !== (by <= y)) xs.push(ax + (y - ay) / (by - ay) * (bx - ax));
-                    }
-                }
-                xs.sort((a, b) => a - b);
-                for (let k = 0; k + 1 < xs.length; k += 2) {
-                    const a = Math.max(cx0, xs[k]), b = Math.min(cx1, xs[k + 1]);
-                    if (!(b > a)) continue;
-                    any = true;
-                    const ia = Math.floor(a), ib = Math.min(this.w, Math.floor(b));
-                    if (ia === ib) { cov[ia] += (b - a) / SUB; continue; }
-                    cov[ia] += (ia + 1 - a) / SUB;
-                    for (let i = ia + 1; i < ib; i++) cov[i] += 1 / SUB;
-                    if (ib < this.w) cov[ib] += (b - ib) / SUB;
-                }
-            }
-            if (!any) continue;
-            for (let i = 0; i < this.w; i++) if (cov[i] > 0) this.blend(i, j, color, Math.min(1, cov[i]) * alpha);
-        }
-    }
-    // Polyline [x, y, x, y, ...] of a width in pixels, each segment a filled quad.
-    stroke(pts, color, alpha = 1, width = 1, clip = null, closed = false) {
-        const n = pts.length >> 1, m = closed ? n : n - 1, hw = Math.max(0.5, width / 2);
-        for (let k = 0; k < m; k++) {
-            const ax = pts[2 * k], ay = pts[2 * k + 1], bx = pts[2 * ((k + 1) % n)], by = pts[2 * ((k + 1) % n) + 1];
-            const l = Math.hypot(bx - ax, by - ay);
-            if (!(l > 0)) continue;
-            const ex = (bx - ax) / l * hw, ey = (by - ay) / l * hw;
-            // Square caps, so consecutive segments join without a notch.
-            this.fill([[ax - ex + ey, ay - ey - ex, bx + ex + ey, by + ey - ex, bx + ex - ey, by + ey + ex, ax - ex - ey, ay - ey + ex]], color, alpha, clip);
-        }
-    }
-    // One-pixel line without anti-aliasing (mesh edges, thousands of them).
-    hairline(ax, ay, bx, by, color, alpha, clip) {
-        const n = Math.max(1, Math.ceil(Math.max(Math.abs(bx - ax), Math.abs(by - ay))));
-        for (let k = 0; k <= n; k++) {
-            const x = Math.round(ax + (bx - ax) * k / n), y = Math.round(ay + (by - ay) * k / n);
-            if (clip && (x < clip.x0 || x >= clip.x1 || y < clip.y0 || y >= clip.y1)) continue;
-            this.blend(x, y, color, alpha);
-        }
-    }
-    // Text with its anchor point at (x, y): anchor 'start' | 'middle' | 'end', the baseline
-    // at y. rotate: reads bottom to top, centred on (x, y).
-    text(str, x, y, color, { scale = 2, anchor = 'start', rotate = false } = {}) {
-        const s = ascii(str), adv = 6 * scale, wpx = s.length * adv - scale;
-        const put = (i, j) => {
-            for (let a = 0; a < scale; a++) for (let b = 0; b < scale; b++) this.blend(i + a, j + b, color, 1);
-        };
-        if (rotate) {
-            const x0 = Math.round(x - 7 * scale / 2), y0 = Math.round(y + wpx / 2);
-            for (let c = 0; c < s.length; c++) {
-                const g = FONT[s[c]] || FONT['?'];
-                for (let r = 0; r < 7; r++) for (let q = 0; q < 5; q++) if (g[r] & (16 >> q)) put(x0 + r * scale, y0 - (c * adv + (q + 1) * scale));
-            }
-            return;
-        }
-        const x0 = Math.round(anchor === 'middle' ? x - wpx / 2 : anchor === 'end' ? x - wpx : x), y0 = Math.round(y - 7 * scale);
-        for (let c = 0; c < s.length; c++) {
-            const g = FONT[s[c]] || FONT['?'];
-            for (let r = 0; r < 7; r++) for (let q = 0; q < 5; q++) if (g[r] & (16 >> q)) put(x0 + c * adv + q * scale, y0 + r * scale);
-        }
-    }
 }
 
 // ---------------------------------------------------------------- figure
@@ -343,8 +215,12 @@ export class Figure {
      * view: { x0, x1, y0, y1 } in metres. width: of the whole figure in pixels; the
      * height follows from the equal axis scale. opts: { title, theme: 'light' | 'dark',
      * units: 'mm' | 'um' | 'auto', axes (false: no frame, ticks or labels), maxHeight }.
+     * A plot that is not a cross-section names its axes instead of units: xAxis, yAxis
+     * { label, scale (data to tick value, 1) } and aspect (plot height / width); the
+     * view is then in the data's own units.
      */
-    constructor(view, { width = 900, title = '', theme = 'light', units = 'auto', axes = true, maxHeight = null } = {}) {
+    constructor(view, { width = 900, title = '', theme = 'light', units = 'auto', axes = true, maxHeight = null,
+        xAxis = null, yAxis = null, aspect = null } = {}) {
         this.theme = THEMES[theme] || THEMES.light;
         this.title = title;
         this.axes = axes;
@@ -356,6 +232,10 @@ export class Figure {
         const span = Math.max(view.x1 - view.x0, view.y1 - view.y0);
         this.unit = units === 'auto' ? (span < 2e-3 ? 'um' : 'mm') : units;
         this.unitScale = this.unit === 'um' ? 1e6 : 1e3;
+        const u = this.unit === 'um' ? '\u00b5m' : 'mm';
+        this.xAxis = { label: `x (${u})`, scale: this.unitScale, ...xAxis };
+        this.yAxis = { label: `y (${u})`, scale: this.unitScale, ...yAxis };
+        this.aspect = aspect;
         this.view = { ...view };
     }
 
@@ -367,9 +247,9 @@ export class Figure {
         const B = (a ? 52 : 8) + (this.legend.length ? 26 : 0);
         const W = this.width - L - R;
         const v = this.view;
-        let H = Math.round(W * (v.y1 - v.y0) / (v.x1 - v.x0));
+        let H = Math.round(this.aspect ? W * this.aspect : W * (v.y1 - v.y0) / (v.x1 - v.x0));
         const hMax = this.maxHeight - T - B;
-        if (H > hMax) {
+        if (!this.aspect && H > hMax) {
             H = hMax;
             const w = (v.y1 - v.y0) * W / H, c = 0.5 * (v.x0 + v.x1);
             this.view = { ...v, x0: c - w / 2, x1: c + w / 2 };
@@ -388,9 +268,16 @@ export class Figure {
         return this;
     }
 
-    // Polyline [x, y, x, y, ...] in metres.
-    line(pts, { stroke = [0, 0, 0], width = 1 } = {}) {
-        this.layers.push({ type: 'line', pts, stroke, width });
+    // Polyline [x, y, x, y, ...] in metres. segments: the points are separate pieces
+    // [x0, y0, x1, y1] instead. dash: dash and gap lengths in px, as 'd g'.
+    line(pts, { stroke = [0, 0, 0], width = 1, segments = false, dash = null } = {}) {
+        this.layers.push({ type: 'line', pts, stroke, width, segments, dash });
+        return this;
+    }
+
+    // Text at a point. anchor: 'start' | 'middle' | 'end'; dx, dy: offset in px.
+    text(x, y, str, { fill = null, anchor = 'start', size = 11, dx = 0, dy = 0 } = {}) {
+        this.layers.push({ type: 'text', x, y, str, fill, anchor, size, dx, dy });
         return this;
     }
 
@@ -409,12 +296,12 @@ export class Figure {
     addLegend(color, label) { this.legend.push({ color, label }); return this; }
 
     _frame(lay) {
-        const v = this.view, s = this.unitScale;
-        const tx = ticks(v.x0 * s, v.x1 * s, Math.max(3, Math.round(lay.W / 110)));
-        const ty = ticks(v.y0 * s, v.y1 * s, Math.max(4, Math.round(lay.H / 45)));
+        const v = this.view, sx = this.xAxis.scale, sy = this.yAxis.scale;
+        const tx = ticks(v.x0 * sx, v.x1 * sx, Math.max(3, Math.round(lay.W / 110)));
+        const ty = ticks(v.y0 * sy, v.y1 * sy, Math.max(4, Math.round(lay.H / 45)));
         const X = (x) => lay.L + (x - v.x0) / (v.x1 - v.x0) * lay.W;
         const Y = (y) => lay.T + (v.y1 - y) / (v.y1 - v.y0) * lay.H;
-        return { tx, ty, X, Y, s };
+        return { tx, ty, X, Y, sx, sy };
     }
 
     // Rasters of the image layers at `ss` pixels per plot pixel.
@@ -448,7 +335,7 @@ export class Figure {
 
     /** The figure as an SVG document. Field images are embedded at `imageScale` times the plot resolution. */
     svg({ imageScale = 2 } = {}) {
-        const lay = this.layout(), th = this.theme, { tx, ty, X, Y, s } = this._frame(lay);
+        const lay = this.layout(), th = this.theme, { tx, ty, X, Y, sx, sy } = this._frame(lay);
         const f = (v) => +v.toFixed(2);
         const out = [];
         out.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${lay.width}" height="${lay.height}" viewBox="0 0 ${lay.width} ${lay.height}" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12">`);
@@ -472,8 +359,11 @@ export class Figure {
                     + (l.stroke ? ` ${paint('stroke', l.stroke)} stroke-width="${l.width}" stroke-linejoin="round"` : '') + '/>');
             } else if (l.type === 'line') {
                 let d = '';
-                for (let k = 0; k < l.pts.length; k += 2) d += (k ? 'L' : 'M') + f(X(l.pts[k])) + ' ' + f(Y(l.pts[k + 1]));
-                out.push(`<path d="${d}" fill="none" ${paint('stroke', l.stroke)} stroke-width="${l.width}" stroke-linecap="round"/>`);
+                for (let k = 0; k < l.pts.length; k += 2) d += (k && !(l.segments && k % 4 === 0) ? 'L' : 'M') + f(X(l.pts[k])) + ' ' + f(Y(l.pts[k + 1]));
+                out.push(`<path d="${d}" fill="none" ${paint('stroke', l.stroke)} stroke-width="${l.width}" stroke-linecap="round"`
+                    + (l.dash ? ` stroke-dasharray="${l.dash}"` : '') + '/>');
+            } else if (l.type === 'text') {
+                out.push(`<text x="${f(X(l.x) + l.dx)}" y="${f(Y(l.y) + l.dy)}" font-size="${l.size}" text-anchor="${l.anchor}" ${paint('fill', l.fill || th.fg)}>${esc(l.str)}</text>`);
             } else if (l.type === 'mesh') {
                 // Each edge once, and only those inside the window.
                 const seen = new Set(), v = this.view;
@@ -494,18 +384,17 @@ export class Figure {
         if (this.axes) {
             out.push(`<rect x="${lay.L}" y="${lay.T}" width="${lay.W}" height="${lay.H}" fill="none" stroke="${fg}" stroke-width="1"/>`);
             for (const t of tx.values) {
-                const x = f(X(t / s));
+                const x = f(X(t / sx));
                 out.push(`<line x1="${x}" y1="${lay.T + lay.H}" x2="${x}" y2="${lay.T + lay.H + 5}" stroke="${fg}"/>`);
                 out.push(`<text x="${x}" y="${lay.T + lay.H + 19}" text-anchor="middle" fill="${fg}">${tx.label(t)}</text>`);
             }
             for (const t of ty.values) {
-                const y = f(Y(t / s));
+                const y = f(Y(t / sy));
                 out.push(`<line x1="${lay.L - 5}" y1="${y}" x2="${lay.L}" y2="${y}" stroke="${fg}"/>`);
                 out.push(`<text x="${lay.L - 9}" y="${y + 4}" text-anchor="end" fill="${fg}">${ty.label(t)}</text>`);
             }
-            const u = this.unit === 'um' ? 'µm' : 'mm';
-            out.push(`<text x="${lay.L + lay.W / 2}" y="${lay.T + lay.H + 38}" text-anchor="middle" fill="${fg}">x (${u})</text>`);
-            out.push(`<text transform="translate(16 ${lay.T + lay.H / 2}) rotate(-90)" text-anchor="middle" fill="${fg}">y (${u})</text>`);
+            out.push(`<text x="${lay.L + lay.W / 2}" y="${lay.T + lay.H + 38}" text-anchor="middle" fill="${fg}">${esc(this.xAxis.label)}</text>`);
+            out.push(`<text transform="translate(16 ${lay.T + lay.H / 2}) rotate(-90)" text-anchor="middle" fill="${fg}">${esc(this.yAxis.label)}</text>`);
         }
         if (this.title) out.push(`<text x="${lay.L}" y="23" font-size="14" font-weight="bold" fill="${fg}">${esc(this.title)}</text>`);
         if (this.colorbar) {
@@ -526,85 +415,25 @@ export class Figure {
             const y = lay.height - 20;
             out.push(`<rect x="${lx}" y="${y}" width="14" height="12" ${paint('fill', e.color)} stroke="${fg}" stroke-width="0.5"/>`);
             out.push(`<text x="${lx + 19}" y="${y + 10}" fill="${fg}">${esc(e.label)}</text>`);
-            lx += 19 + 7.2 * ascii(e.label).length + 18;
+            lx += 19 + 7.2 * String(e.label).length + 18;
         }
         out.push('</svg>');
         return out.join('\n');
     }
 
-    /** The figure as PNG file bytes. scale: integer pixel scale of the whole figure. */
+    /**
+     * The figure as PNG file bytes (Node): the SVG rendered by resvg with the bundled
+     * DejaVu Sans, so the text is the same on every machine. scale: pixel scale of the
+     * whole figure.
+     */
     png({ scale = 1 } = {}) {
-        const lay = this.layout(), th = this.theme, { tx, ty, X, Y, s } = this._frame(lay);
-        const k = Math.max(1, Math.round(scale));
-        const c = new Canvas(lay.width * k, lay.height * k, th.bg);
-        const clip = { x0: lay.L * k, y0: lay.T * k, x1: (lay.L + lay.W) * k, y1: (lay.T + lay.H) * k };
-        const px = (p) => { const q = new Float64Array(p.length); for (let i = 0; i < p.length; i += 2) { q[i] = X(p[i]) * k; q[i + 1] = Y(p[i + 1]) * k; } return q; };
-        c.fill([[clip.x0, clip.y0, clip.x1, clip.y0, clip.x1, clip.y1, clip.x0, clip.y1]], th.plot);
-        const rasters = this._rasters(lay, k);
-        let ri = 0;
-        for (const l of this.layers) {
-            if (l.type === 'image') {
-                const r = rasters[ri++];
-                for (let j = 0; j < r.h; j++) {
-                    for (let i = 0; i < r.w; i++) {
-                        const q = 4 * (j * r.w + i);
-                        if (r.px[q + 3]) c.blend(clip.x0 + i, clip.y0 + j, [r.px[q], r.px[q + 1], r.px[q + 2]], 1);
-                    }
-                }
-            } else if (l.type === 'poly') {
-                const loops = l.loops.map(px);
-                if (l.fill) c.fill(loops, l.fill, l.fill[3] ?? 1, clip);
-                if (l.stroke) for (const p of loops) c.stroke(p, l.stroke, l.stroke[3] ?? 1, l.width * k, clip, true);
-            } else if (l.type === 'line') {
-                c.stroke(px(l.pts), l.stroke, l.stroke[3] ?? 1, l.width * k, clip);
-            } else if (l.type === 'mesh') {
-                const v = this.view;
-                this._meshSegments(l, (ax, ay, bx, by) => {
-                    if (Math.max(ax, bx) < v.x0 || Math.min(ax, bx) > v.x1 || Math.max(ay, by) < v.y0 || Math.min(ay, by) > v.y1) return;
-                    c.hairline(X(ax) * k, Y(ay) * k, X(bx) * k, Y(by) * k, l.stroke, (l.stroke[3] ?? 1) * 0.6, clip);
-                });
-            }
-        }
-        const fg = th.fg, fs = 2 * k, line = (x0, y0, x1, y1) => c.stroke([x0 * k, y0 * k, x1 * k, y1 * k], fg, 1, k);
-        if (this.axes) {
-            c.stroke([clip.x0, clip.y0, clip.x1, clip.y0, clip.x1, clip.y1, clip.x0, clip.y1], fg, 1, k, null, true);
-            for (const t of tx.values) {
-                const x = X(t / s);
-                line(x, lay.T + lay.H, x, lay.T + lay.H + 5);
-                c.text(tx.label(t), x * k, (lay.T + lay.H + 22) * k, fg, { scale: fs, anchor: 'middle' });
-            }
-            for (const t of ty.values) {
-                const y = Y(t / s);
-                line(lay.L - 5, y, lay.L, y);
-                c.text(ty.label(t), (lay.L - 9) * k, (y + 7) * k, fg, { scale: fs, anchor: 'end' });
-            }
-            c.text(`x (${this.unit})`, (lay.L + lay.W / 2) * k, (lay.T + lay.H + 43) * k, fg, { scale: fs, anchor: 'middle' });
-            c.text(`y (${this.unit})`, 12 * k, (lay.T + lay.H / 2) * k, fg, { scale: fs, rotate: true });
-        }
-        if (this.title) c.text(this.title, lay.L * k, 26 * k, fg, { scale: fs });
-        if (this.colorbar) {
-            const cb = this.colorbar, x = lay.L + lay.W + 16;
-            for (let j = 0; j < lay.H * k; j++) {
-                const col = colorAt(cb.map, 1 - (j + 0.5) / (lay.H * k));
-                for (let i = 0; i < 14 * k; i++) c.blend(x * k + i, lay.T * k + j, col, 1);
-            }
-            c.stroke([x * k, lay.T * k, (x + 14) * k, lay.T * k, (x + 14) * k, (lay.T + lay.H) * k, x * k, (lay.T + lay.H) * k], fg, 1, k, null, true);
-            for (const t of cb.ticks) {
-                const y = lay.T + lay.H * (1 - t.u);
-                line(x + 14, y, x + 18, y);
-                c.text(t.label, (x + 21) * k, (y + 7) * k, fg, { scale: fs });
-            }
-            c.text(cb.title, (lay.width - 10) * k, (lay.T + lay.H / 2) * k, fg, { scale: fs, rotate: true });
-        }
-        let lx = lay.L;
-        for (const e of this.legend) {
-            const y = lay.height - 20;
-            c.fill([[lx * k, y * k, (lx + 14) * k, y * k, (lx + 14) * k, (y + 12) * k, lx * k, (y + 12) * k]], e.color, e.color[3] ?? 1);
-            c.stroke([lx * k, y * k, (lx + 14) * k, y * k, (lx + 14) * k, (y + 12) * k, lx * k, (y + 12) * k], fg, 1, k, null, true);
-            c.text(e.label, (lx + 19) * k, (y + 13) * k, fg, { scale: fs });
-            lx += 19 + 12 * ascii(e.label).length + 18;
-        }
-        return encodePng(c.px, c.w, c.h, 3);
+        if (!Resvg) throw new Error('png() needs Node and the @resvg/resvg-js package. Use svg() elsewhere.');
+        const k = scale > 0 ? scale : 1;
+        const r = new Resvg(this.svg({ imageScale: Math.max(2, Math.ceil(k)) }), {
+            fitTo: { mode: 'zoom', value: k },
+            font: { fontFiles: FONT_FILES, loadSystemFonts: false, defaultFontFamily: 'DejaVu Sans' },
+        });
+        return new Uint8Array(r.render().asPng());
     }
 
     /**
@@ -614,15 +443,15 @@ export class Figure {
      * the plot resolution; shapes stay vectors, so they are sharp at any zoom.
      */
     plotly({ imageScale = 2 } = {}) {
-        const lay = this.layout(), th = this.theme, v = this.view, s = this.unitScale;
+        const lay = this.layout(), th = this.theme, v = this.view;
         const rgba = (c) => `rgba(${c[0]},${c[1]},${c[2]},${c[3] ?? 1})`;
-        const n = (x) => +(x * s).toPrecision(9);
-        const pathOf = (p, close) => {
+        const nx = (x) => +(x * this.xAxis.scale).toPrecision(9), ny = (y) => +(y * this.yAxis.scale).toPrecision(9);
+        const pathOf = (p, close, segments = false) => {
             let d = '';
-            for (let k = 0; k < p.length; k += 2) d += (k ? 'L' : 'M') + n(p[k]) + ',' + n(p[k + 1]);
+            for (let k = 0; k < p.length; k += 2) d += (k && !(segments && k % 4 === 0) ? 'L' : 'M') + nx(p[k]) + ',' + ny(p[k + 1]);
             return d + (close ? 'Z' : '');
         };
-        const shapes = [], images = [];
+        const shapes = [], images = [], annotations = [];
         const rasters = this._rasters(lay, imageScale);
         // Plotly draws, bottom to top: images below, shapes below, traces, images above,
         // shapes above. Layers before the first image go below it, the rest above.
@@ -633,20 +462,25 @@ export class Figure {
             if (l.type === 'image') {
                 const r = rasters[ri++];
                 images.push({ source: 'data:image/png;base64,' + base64(encodePng(r.px, r.w, r.h, 4)), xref: 'x', yref: 'y',
-                    x: n(v.x0), y: n(v.y1), sizex: n(v.x1 - v.x0), sizey: n(v.y1 - v.y0), sizing: 'stretch', xanchor: 'left', yanchor: 'top',
+                    x: nx(v.x0), y: ny(v.y1), sizex: nx(v.x1 - v.x0), sizey: ny(v.y1 - v.y0), sizing: 'stretch', xanchor: 'left', yanchor: 'top',
                     layer: firstImage > 0 ? 'above' : 'below' });
             } else if (l.type === 'poly') {
                 shapes.push({ type: 'path', path: l.loops.map(p => pathOf(p, true)).join(' '), fillrule: 'evenodd', layer,
                     fillcolor: l.fill ? rgba(l.fill) : 'rgba(0,0,0,0)',
                     line: l.stroke ? { color: rgba(l.stroke), width: l.width } : { width: 0 } });
             } else if (l.type === 'line') {
-                shapes.push({ type: 'path', path: pathOf(l.pts, false), layer, fillcolor: 'rgba(0,0,0,0)', line: { color: rgba(l.stroke), width: l.width } });
+                shapes.push({ type: 'path', path: pathOf(l.pts, false, l.segments), layer, fillcolor: 'rgba(0,0,0,0)',
+                    line: { color: rgba(l.stroke), width: l.width, ...(l.dash ? { dash: 'dot' } : {}) } });
+            } else if (l.type === 'text') {
+                annotations.push({ x: nx(l.x), y: ny(l.y), text: esc(l.str), showarrow: false, xshift: l.dx, yshift: -l.dy,
+                    xanchor: l.anchor === 'start' ? 'left' : l.anchor === 'end' ? 'right' : 'center', yanchor: 'bottom',
+                    font: { size: l.size, color: rgba(l.fill || th.fg) } });
             } else if (l.type === 'mesh') {
                 // Every edge once, as one open path.
                 const seen = new Set();
                 let d = '';
                 this._meshSegments(l, (ax, ay, bx, by) => {
-                    const a = n(ax) + ',' + n(ay), b = n(bx) + ',' + n(by);
+                    const a = nx(ax) + ',' + ny(ay), b = nx(bx) + ',' + ny(by);
                     const key = a < b ? a + '|' + b : b + '|' + a;
                     if (seen.has(key)) return;
                     seen.add(key);
@@ -655,7 +489,7 @@ export class Figure {
                 shapes.push({ type: 'path', path: d, layer, fillcolor: 'rgba(0,0,0,0)', line: { color: rgba(l.stroke), width: 0.5 } });
             }
         });
-        const fg = rgbStr(th.fg), unit = this.unit === 'um' ? '\u00b5m' : 'mm';
+        const fg = rgbStr(th.fg);
         const axis = (title, range, extra) => ({ title: { text: title }, range, showgrid: false, zeroline: false, ticks: 'outside',
             linecolor: fg, tickcolor: fg, mirror: true, showline: this.axes, visible: this.axes, ...extra });
         const data = [];
@@ -679,9 +513,9 @@ export class Figure {
             margin: { l: lay.L, r: this.colorbar ? 20 : lay.R, t: lay.T + (this.title ? 6 : 0), b: lay.B },
             title: this.title ? { text: esc(this.title), x: 0, xref: 'paper', xanchor: 'left', font: { size: 15 } } : undefined,
             paper_bgcolor: rgbStr(th.bg), plot_bgcolor: rgbStr(th.plot), font: { color: fg },
-            xaxis: axis(`x (${unit})`, [n(v.x0), n(v.x1)], { constrain: 'domain' }),
-            yaxis: axis(`y (${unit})`, [n(v.y0), n(v.y1)], { scaleanchor: 'x', scaleratio: 1, constrain: 'domain' }),
-            shapes, images,
+            xaxis: axis(this.xAxis.label, [nx(v.x0), nx(v.x1)], { constrain: 'domain' }),
+            yaxis: axis(this.yAxis.label, [ny(v.y0), ny(v.y1)], this.aspect ? {} : { scaleanchor: 'x', scaleratio: 1, constrain: 'domain' }),
+            shapes, images, annotations,
             showlegend: this.legend.length > 0,
             legend: { orientation: 'h', x: 0, y: -0.02, yref: 'container', yanchor: 'bottom' },
         };
@@ -719,15 +553,18 @@ Plotly.newPlot('plot', fig.data, fig.layout, fig.config);
 
     /**
      * Write the figure to a file (Node), the format by its extension: .svg, .png, .html
-     * (interactive, with Plotly) or .json (the Plotly figure).
+     * (interactive, with Plotly) or .json (the Plotly figure). Missing directories of the
+     * path are made.
      */
     save(file, opts = {}) {
         if (!fs) throw new Error('save() needs Node. Use svg(), png(), html() or plotly() and store the result yourself.');
+        if (!/\.(svg|png|html?|json)$/i.test(file)) throw new Error(`Unknown figure format of "${file}": use .svg, .png, .html or .json.`);
+        const dir = file.replace(/[^/\\]*$/, '');
+        if (dir) fs.mkdirSync(dir, { recursive: true });
         if (/\.svg$/i.test(file)) fs.writeFileSync(file, this.svg(opts));
         else if (/\.png$/i.test(file)) fs.writeFileSync(file, this.png(opts));
         else if (/\.html?$/i.test(file)) fs.writeFileSync(file, this.html(opts));
-        else if (/\.json$/i.test(file)) fs.writeFileSync(file, JSON.stringify(this.plotly(opts)));
-        else throw new Error(`Unknown figure format of "${file}": use .svg, .png, .html or .json.`);
+        else fs.writeFileSync(file, JSON.stringify(this.plotly(opts)));
         return file;
     }
 }
@@ -1000,6 +837,32 @@ export function plotField(fields, opts = {}) {
     return fig;
 }
 
+/**
+ * |E| of one mode of line.modes(): plotMode(modes, idx), idx as in modes.modes[].idx.
+ * The field is drawn on the triangles of the mode solve's mesh. The default view is
+ * the solved domain, which an open line shrinks to the field region.
+ * opts: { scale, max, range, min, colormap, view, width, title, theme, units }.
+ */
+export function plotMode(modes, idx, opts = {}) {
+    const info = modes.modes.find(m => m.idx === idx);
+    if (!info) throw new Error(`No mode with idx ${idx} in this result.`);
+    const field = modes.field(idx);
+    if (!field || !field.mesh) throw new Error(`Mode ${idx} has no field.`);
+    const geometry = modes.geometry, d = modes.domain;
+    const view = resolveView(geometry, opts.view ?? (d ? { x0: d.x_min, x1: d.x_max, y0: d.y_min, y1: d.y_max } : 'signal'));
+    const eps = isFinite(info.eps_eff) ? `, eps_eff ${info.eps_eff.toFixed(3)}` : '';
+    const fig = new Figure(view, { title: `|E| of mode ${idx}${eps} at ${freqLabel(modes.freq)}`, ...opts });
+    fig.layout();
+    const map = opts.colormap ?? 'inferno';
+    const sc = fieldScale(triSamples(field.mesh.tris, field.mesh.E, fig.view), opts, '|E|', 'normalized');
+    fig.image(r => r.triangles(field.mesh.tris, field.mesh.E, (val) => colorAt(map, sc.u(val))));
+    addDielectrics(fig, geometry, { alpha: 0 });
+    addConductors(fig, geometry, { byRole: false });
+    fig.setColorbar(map, sc.ticks, sc.title);
+    fig.scaleMax = sc.max;
+    return fig;
+}
+
 // |E| on a grid from its components, the imaginary parts included when present.
 function gridMagnitude(g) {
     return g.Ex.map((row, r) => Float64Array.from(row, (ex, k) =>
@@ -1011,8 +874,11 @@ function gridMagnitude(g) {
  * currents: true), per 1 A in each trace.
  * A rectangular conductor is a graded grid block { x, y, J }, a shaped one (trapezoid,
  * ring, polygon) its triangles { tris, Jv } with |J| at the vertices; both are drawn.
- * opts: { mode, scale, max, range, min, colormap, mesh (true: the skin mesh edges),
- *         view, width, title, theme, units }.
+ * quantity 'K' draws the surface current density |K| along the conductor faces instead
+ * (A/m per 1 A, the quasi-static solver's current, or the full-wave one of faces that
+ * have no solved interior).
+ * opts: { mode, quantity ('J' | 'K'), scale, max, range, min, colormap, mesh (true: the
+ *         skin mesh edges), lineWidth (K, px), view, width, title, theme, units }.
  */
 export function plotCurrent(fields, opts = {}) {
     const geometry = fields.geometry, view = resolveView(geometry, opts.view);
@@ -1020,6 +886,23 @@ export function plotCurrent(fields, opts = {}) {
     const fig = new Figure(view, { title: `|J| of the ${m.name ?? ''} mode at ${freqLabel(fields.freq)}`.replace('  ', ' '), ...opts });
     fig.layout();
     const v = fig.view, map = opts.colormap ?? 'viridis';
+    if (opts.quantity === 'K') {
+        // Face segments as parallel arrays { x0, y0, x1, y1, K }.
+        const k = m.K, segs = [];
+        if (!k || !k.K) throw new Error('These fields have no surface current: call fields(freq, { currents: true }).');
+        for (let i = 0; i < k.K.length; i++) if (isFinite(k.K[i])) segs.push({ x0: k.x0[i], y0: k.y0[i], x1: k.x1[i], y1: k.y1[i], K: k.K[i] });
+        // Each segment weighs by its length.
+        const ks = segs.filter(s => s.K > 0 && inView(v, Math.min(s.x0, s.x1), Math.max(s.x0, s.x1), Math.min(s.y0, s.y1), Math.max(s.y0, s.y1)))
+            .map(s => [s.K, Math.hypot(s.x1 - s.x0, s.y1 - s.y0)]);
+        const scK = fieldScale(ks, opts, '|K|', 'A/m');
+        if (!opts.title) fig.title = `|K| of the ${m.name ?? ''} mode at ${freqLabel(fields.freq)}`.replace('  ', ' ');
+        addDielectrics(fig, geometry);
+        addConductors(fig, geometry, { byRole: false, alpha: 0.25 });
+        for (const s of segs) fig.line([s.x0, s.y0, s.x1, s.y1], { stroke: colorAt(map, scK.u(s.K)), width: opts.lineWidth ?? 3 });
+        fig.setColorbar(map, scK.ticks, scK.title);
+        fig.scaleMax = scK.max;
+        return fig;
+    }
     const blocks = (m.J || []).filter(Boolean);
     const samples = [];
     for (const b of blocks) {
@@ -1042,5 +925,130 @@ export function plotCurrent(fields, opts = {}) {
     addConductors(fig, geometry, { fill: false });
     fig.setColorbar(map, sc.ticks, sc.title);
     fig.scaleMax = sc.max;
+    return fig;
+}
+
+// ---------------------------------------------------------------- eye diagrams
+
+// Line pieces [x0, y0, x1, y1, ...] where z[row][column] on the grid x, y crosses
+// `level`, linear along the cell edges. Cells with a null or NaN corner are skipped.
+export function contourSegments(x, y, z, level) {
+    const out = [];
+    const ok = (v) => v !== null && v === v;
+    for (let r = 0; r + 1 < y.length; r++) {
+        for (let k = 0; k + 1 < x.length; k++) {
+            const a = z[r][k], b = z[r][k + 1], c = z[r + 1][k + 1], d = z[r + 1][k];
+            if (!ok(a) || !ok(b) || !ok(c) || !ok(d)) continue;
+            // Crossings of the four edges, in order around the cell.
+            const pts = [];
+            const edge = (va, vb, xa, ya, xb, yb) => {
+                if ((va < level) === (vb < level)) return;
+                const t = (level - va) / (vb - va);
+                pts.push(xa + t * (xb - xa), ya + t * (yb - ya));
+            };
+            edge(a, b, x[k], y[r], x[k + 1], y[r]);
+            edge(b, c, x[k + 1], y[r], x[k + 1], y[r + 1]);
+            edge(c, d, x[k + 1], y[r + 1], x[k], y[r + 1]);
+            edge(d, a, x[k], y[r + 1], x[k], y[r]);
+            if (pts.length === 4) out.push(...pts);
+            else if (pts.length === 8) {
+                // Saddle: the centre value decides which corners join.
+                const lowCentre = (a + b + c + d) / 4 < level;
+                if ((a < level) === lowCentre) out.push(pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7]);
+                else out.push(pts[6], pts[7], pts[0], pts[1], pts[2], pts[3], pts[4], pts[5]);
+            }
+        }
+    }
+    return out;
+}
+
+const OPEN = [74, 222, 128], CLOSED = [248, 113, 113];
+const uiLabel = (ui) => !(ui > 0) ? 'Time (UI)' : `Time (UI = ${ui >= 1e-9 ? +(ui * 1e9).toPrecision(4) + ' ns' : +(ui * 1e12).toPrecision(4) + ' ps'})`;
+
+// A figure over 2 UI and a voltage range, with the voltage axis in mV below 1 V.
+function eyeFigure(y0, y1, ui, opts, title) {
+    const mv = Math.max(Math.abs(y0), Math.abs(y1)) < 1;
+    return new Figure({ x0: 0, x1: 2, y0, y1 }, {
+        theme: 'dark', title, aspect: 0.62,
+        xAxis: { label: uiLabel(ui), scale: 1 }, yAxis: { label: mv ? 'Voltage (mV)' : 'Voltage (V)', scale: mv ? 1e3 : 1 },
+        ...opts,
+    });
+}
+
+// Color bar of a log10 quantity from `lo` to 0.
+function decadeBar(fig, map, lo, title) {
+    const step = -lo > 8 ? 3 : -lo > 4 ? 2 : 1, tk = [];
+    for (let e = 0; e >= lo - 1e-9; e -= step) tk.push({ u: 1 - e / lo, label: e === 0 ? '1' : `1e${e}` });
+    fig.setColorbar(map, tk, title);
+}
+
+/**
+ * Statistical eye of a pattern run: plotStatEye(result) or plotStatEye(result.statEye).
+ * The probability density over 2 UI and voltage, BER contours every three decades down
+ * to the target BER (white), the eye height at the sample point and the eye width at
+ * the threshold (green).
+ * opts: { decades (of density shown below the target BER, 4), contours (false: none),
+ *         colormap, width, title, theme, aspect }.
+ */
+export function plotStatEye(result, opts = {}) {
+    const s = result && result.statEye ? result.statEye : result;
+    if (!s || !s.plot) throw new Error('No statistical eye in this result: run pattern() with statEye set.');
+    const { x, y, density, logBer } = s.plot;
+    const lt = Math.log10(s.ber), map = opts.colormap ?? 'eye';
+    let dMin = Infinity;
+    for (const row of density) for (const d of row) if (d !== null && d < dMin) dMin = d;
+    const lo = Math.floor(Math.max(dMin, lt - (opts.decades ?? 4)));
+    const fig = eyeFigure(y[0], y[y.length - 1], s.ui, opts, opts.title ?? `Statistical eye, BER 1e${Math.round(lt)}`);
+    fig.image(r => r.grid(x, y, density, (v) => colorAt(map, 1 - v / lo)));
+    if (opts.contours !== false) {
+        for (let e = -3; e > lt + 1e-9; e -= 3) fig.line(contourSegments(x, y, logBer, e), { stroke: [159, 183, 217], width: 1, segments: true });
+        fig.line(contourSegments(x, y, logBer, lt), { stroke: [255, 255, 255], width: 2, segments: true });
+    }
+    const xs = 1 - s.centre;
+    if (s.height > 0) {
+        fig.line([xs, s.sampleBottom, xs, s.sampleTop], { stroke: OPEN, width: 2 });
+        fig.text(xs, s.sampleTop, 'EH', { fill: OPEN, anchor: 'middle', dy: -4 });
+    }
+    if (s.width > 0) {
+        fig.line([xs + s.widthLeft, s.thr, xs + s.widthRight, s.thr], { stroke: OPEN, width: 2 });
+        fig.text(xs + s.widthRight, s.thr, 'EW', { fill: OPEN, dx: 4, dy: 4 });
+    } else {
+        fig.text(1, s.thr, 'closed', { fill: CLOSED, anchor: 'middle' });
+    }
+    decadeBar(fig, map, lo, 'Probability density');
+    return fig;
+}
+
+/**
+ * Eye diagram of the simulated bits of a pattern run: plotEye(result). The density of
+ * the waveform folded over 2 UI, on a log scale below its peak, with the eye height at
+ * the centre and the eye width at the threshold (green, red when closed).
+ * opts: { decades (3), colormap, width, title, theme, aspect }.
+ */
+export function plotEye(result, opts = {}) {
+    const h = result && result.eyeHist, inf = (result && result.eyeInfo) || {};
+    if (!h) throw new Error('No eye histogram in this result: plotEye takes the result of pattern().');
+    const decades = opts.decades ?? 3, map = opts.colormap ?? 'eye';
+    let peak = 0;
+    for (const v of h.counts) if (v > peak) peak = v;
+    const z = Array.from({ length: h.vBins }, (_, j) => Array.from({ length: h.tBins }, (_, i) => {
+        const v = h.counts[j * h.tBins + i];
+        return v > 0 ? Math.log10(v / peak) : null;
+    }));
+    // Bin centres, the outer ones moved to the edges so the image fills the window.
+    const x = Array.from({ length: h.tBins }, (_, i) => i === 0 ? 0 : i === h.tBins - 1 ? 2 : 2 * (i + 0.5) / h.tBins);
+    const y = Array.from({ length: h.vBins }, (_, j) => j === 0 ? h.y0 : j === h.vBins - 1 ? h.y1 : h.y0 + (h.y1 - h.y0) * (j + 0.5) / h.vBins);
+    const fig = eyeFigure(h.y0, h.y1, inf.ui, opts, opts.title ?? 'Eye diagram');
+    fig.image(r => r.grid(x, y, z, (v) => colorAt(map, 1 + v / decades)));
+    if (isFinite(inf.heightTop)) {
+        const open = inf.heightTop > inf.heightBottom, c = open ? OPEN : CLOSED;
+        fig.line([1, inf.heightBottom, 1, inf.heightTop], { stroke: c, width: 2 });
+        fig.text(1, Math.max(inf.heightTop, inf.heightBottom), open ? 'EH' : 'closed', { fill: c, anchor: 'middle', dy: -4 });
+        if (inf.widthRight > inf.widthLeft) {
+            fig.line([inf.widthLeft, inf.thr, inf.widthRight, inf.thr], { stroke: c, width: 2 });
+            fig.text(inf.widthRight, inf.thr, 'EW', { fill: c, dx: 4, dy: 4 });
+        }
+    }
+    decadeBar(fig, map, -decades, 'Density / peak');
     return fig;
 }

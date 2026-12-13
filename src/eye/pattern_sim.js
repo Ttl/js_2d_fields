@@ -482,16 +482,16 @@ function patternSim(ctx, dt0) {
         const j = ctx.cfg.stimulus.jitter;
         if (!j.times) {
             const pe = jitterPerEdge(j);
-            eqMetrics.push({ label: 'TX jitter per edge', value: `${fmtTime(pe.rj)} rms + ${fmtTime(pe.dj)} pp`,
+            eqMetrics.push({ label: 'TX jitter per edge', num: [pe.rj, pe.dj], unit: ['s', 's'], value: `${fmtTime(pe.rj)} rms + ${fmtTime(pe.dj)} pp`,
                 note: `random (Rj with the PW Rj) plus dual Dirac (DjDD with the PW DDj); ${fmtTime(pe.tj)} total at BER 1e-12` });
         }
-        eqMetrics.push({ label: 'TX jitter of this run', value: `${fmtTime(peak)} largest displacement`,
+        eqMetrics.push({ label: 'TX jitter of this run', num: peak, unit: 's', value: `${fmtTime(peak)} largest displacement`,
             note: `one random draw per bit over ${nb} bits; the eye shows this draw, not the BER 1e-12 tails` });
     }
     if (choice) {
         const pins = eyeAnalysis(main, dt, ui, spb, nb);
         const ph = pins.metrics.find(m => m.label === 'Eye height (centre)');
-        if (ph) eqMetrics.push({ label: 'Eye height at the pins (no RX EQ)', value: ph.value });
+        if (ph) eqMetrics.push({ label: 'Eye height at the pins (no RX EQ)', num: ph.num, unit: ph.unit, value: ph.value });
         if (txEq.auto || txEq.name || (stim.fir && stim.fir[1] !== 1)) {
             const db = presetDbFromFir(choice.fir);
             // Taps 0 / 1 / 0 (PCIe P4) send plain NRZ.
@@ -502,16 +502,16 @@ function patternSim(ctx, dt0) {
                     + `taps ${choice.fir.map(c => c.toFixed(3)).join(' / ')}`
                     + (choice.firName === 'P10' ? '; P10 at its nominal maximum boost, the real one follows the LF level the transmitter advertises' : '') });
         }
-        if (choice.adc !== null) eqMetrics.push({ label: 'CTLE DC gain' + (eq.ctle.auto ? ' (chosen)' : ''), value: `${choice.adc} dB`,
+        if (choice.adc !== null) eqMetrics.push({ label: 'CTLE DC gain' + (eq.ctle.auto ? ' (chosen)' : ''), num: choice.adc, unit: 'dB', value: `${choice.adc} dB`,
             note: eq.ctle.order === 2 ? '2nd-order CTLE' : '1st-order CTLE' });
-        if (choice.dfe) eqMetrics.push({ label: 'DFE taps', value: choice.dfe.map((x, k) => fmtV(x) + (choice.dfeLimited[k] ? ' (at its limit)' : '')).join(', '),
+        if (choice.dfe) eqMetrics.push({ label: 'DFE taps', num: Array.from(choice.dfe), unit: 'V', value: choice.dfe.map((x, k) => fmtV(x) + (choice.dfeLimited[k] ? ' (at its limit)' : '')).join(', '),
             note: 'ideal decisions; each tap the post-cursor at the sampling point, within its limit' });
         choice.pdaSample = pdaAt(choice.q, choice.sample, spb, choice.dfe || []);
-        eqMetrics.push({ label: 'Pulse-response eye estimate', value: fmtV(choice.pdaSample.height), note: 'peak distortion at the sample point: main cursor minus the residual ISI, worst case' });
+        eqMetrics.push({ label: 'Pulse-response eye estimate', num: choice.pdaSample.height, unit: 'V', value: fmtV(choice.pdaSample.height), note: 'peak distortion at the sample point: main cursor minus the residual ISI, worst case' });
         if (search && search.count > 1) {
             const name = (c) => [c.firName, c.adc !== null ? `${c.adc} dB` : null].filter(Boolean).join(' / ');
             const r = choice.stat, same = search.pdaBest === choice;
-            eqMetrics.push({ label: 'Equalization objective', value: r.height * r.width > 0 ? `EH x EW = ${fmtV(r.height)} x ${r.width.toFixed(3)} UI` : 'all eyes closed: peak distortion',
+            eqMetrics.push({ label: 'Equalization objective', num: [r.height, r.width], unit: ['V', 'UI'], value: r.height * r.width > 0 ? `EH x EW = ${fmtV(r.height)} x ${r.width.toFixed(3)} UI` : 'all eyes closed: peak distortion',
                 note: `statistical eye height times width at the target BER over ${search.count} TX preset / CTLE combinations`
                     + (same ? '; the peak-distortion estimate picks the same' : `; the peak-distortion estimate would pick ${name(search.pdaBest)}`) });
         }
@@ -523,8 +523,8 @@ function patternSim(ctx, dt0) {
     for (let n = 0; n < nShow; n++) t[n] = n * dt;
     const traces = Object.fromEntries(Object.entries(full).map(([k, v]) => [k, v.slice(0, nShow)]));
     const metrics = { list: [
-        { label: 'Bit rate / UI', value: `${+(stim.bitRate / 1e9).toPrecision(4)} Gb/s / ${fmtTime(ui)}` },
-        { label: 'Pattern length', value: `${nb} bits` },
+        { label: 'Bit rate / UI', num: [stim.bitRate, ui], unit: ['b/s', 's'], value: `${+(stim.bitRate / 1e9).toPrecision(4)} Gb/s / ${fmtTime(ui)}` },
+        { label: 'Pattern length', num: nb, unit: 'bits', value: `${nb} bits` },
         ...eye.metrics, delayMetric, ...eqMetrics,
     ].filter(Boolean), crossTime: NaN };
     const res = {
@@ -667,23 +667,23 @@ function statEyeOf(ctx, { resp, choice, search, stim, spb, dt, split, dfeTaps, d
     const r = c.stat, sigmaSlow = r.sigmaSlow;
     const berTxt = berLabel(ber);
     const metrics = [];
-    metrics.push({ label: `Statistical eye height (BER ${berTxt})`, value: r.height > 0 ? fmtV(r.height) : 'closed',
+    metrics.push({ label: `Statistical eye height (BER ${berTxt})`, num: r.height, unit: 'V', value: r.height > 0 ? fmtV(r.height) : 'closed',
         note: 'at the sample point, with the DFE taps of the sample point; independent random bits and the TX jitter tails' });
-    metrics.push({ label: `Statistical eye width (BER ${berTxt})`, value: r.width > 0 ? `${fmtTime(r.width * stim.ui)} (${r.width.toFixed(3)} UI)` : 'closed',
+    metrics.push({ label: `Statistical eye width (BER ${berTxt})`, num: [r.width * stim.ui, r.width], unit: ['s', 'UI'], value: r.width > 0 ? `${fmtTime(r.width * stim.ui)} (${r.width.toFixed(3)} UI)` : 'closed',
         note: 'at the zero-crossing line (the mid level)' });
     const o = srch.offsets, step = o.length > 1 ? o[1] - o[0] : 0;
-    metrics.push({ label: 'Sample point', value: `${c.offset >= 0 ? '+' : ''}${(+c.offset.toFixed(4))} UI from the mean UI centre`,
+    metrics.push({ label: 'Sample point', num: c.offset, unit: 'UI', value: `${c.offset >= 0 ? '+' : ''}${(+c.offset.toFixed(4))} UI from the mean UI centre`,
         note: `the best eye height x width of the offsets ${o[0]} to ${o[o.length - 1]} UI${step ? ` in steps of ${+step.toFixed(4)} UI` : ''}, the DFE taps recomputed at each;`
             + ' mean UI centre: middle of the median zero-line crossings' });
-    metrics.push({ label: 'BER at the sample point', value: r.berSample < 1e-30 ? '< 1e-30' : r.berSample.toExponential(1),
+    metrics.push({ label: 'BER at the sample point', num: r.berSample, unit: '', value: r.berSample < 1e-30 ? '< 1e-30' : r.berSample.toExponential(1),
         note: 'decision at the mid level' });
-    if (sigmaSlow > 0) metrics.push({ label: 'Baseline wander (AC coupling)', value: `${fmtV(sigmaSlow)} rms`, note: 'independent random bits, in the statistical eye as a Gaussian' });
+    if (sigmaSlow > 0) metrics.push({ label: 'Baseline wander (AC coupling)', num: sigmaSlow, unit: 'V', value: `${fmtV(sigmaSlow)} rms`, note: 'independent random bits, in the statistical eye as a Gaussian' });
     const mask = cfg.mask ? maskVerdict(r, cfg.mask) : null;
     if (mask) {
         const lim = [mask.eh !== null ? `EH ${fmtV(mask.eh)}` : null, mask.ew !== null ? `EW ${+mask.ew.toFixed(4)} UI` : null].filter(Boolean).join(', ');
         const margin = [mask.eh !== null ? `EH ${mask.ehMargin >= 0 ? '+' : '-'}${fmtV(Math.abs(mask.ehMargin))}` : null,
             mask.ew !== null ? `EW ${mask.ewMargin >= 0 ? '+' : '-'}${Math.abs(mask.ewMargin).toFixed(3)} UI` : null].filter(Boolean).join(', ');
-        metrics.push({ label: 'Eye mask', value: `${mask.pass ? 'pass' : 'fail'} (margin ${margin})`,
+        metrics.push({ label: 'Eye mask', num: mask.pass ? 1 : 0, unit: '', value: `${mask.pass ? 'pass' : 'fail'} (margin ${margin})`,
             note: `minimum ${lim} at BER ${berTxt}` });
     }
     return { out: { ...r, ui: stim.ui, offset: c.offset, mask }, metrics };
@@ -765,13 +765,13 @@ function eyeAnalysis(v, dt, ui, spb, nb, opts = null) {
     for (const d of cr.dev) { dmin = Math.min(dmin, d); dmax = Math.max(dmax, d); ss += d * d; }
     const jpp = dmax - dmin, jrms = Math.sqrt(ss / cr.dev.length);
     const height = c.min1 - c.max0, amp = c.m1 - c.m0;
-    metrics.push({ label: 'Eye height (centre)', value: height > 0 ? `${fmtV(height)} (${fmtPct(height / amp)})` : 'closed', note: 'percentage of the eye amplitude' });
-    metrics.push({ label: 'Eye height (best phase)', value: best > 0 ? `${fmtV(best)} at ${bestOff >= 0 ? '+' : ''}${fmtTime(bestOff)}` : 'closed',
+    metrics.push({ label: 'Eye height (centre)', num: [height, height / amp], unit: ['V', ''], value: height > 0 ? `${fmtV(height)} (${fmtPct(height / amp)})` : 'closed', note: 'percentage of the eye amplitude' });
+    metrics.push({ label: 'Eye height (best phase)', num: [best, bestOff], unit: ['V', 's'], value: best > 0 ? `${fmtV(best)} at ${bestOff >= 0 ? '+' : ''}${fmtTime(bestOff)}` : 'closed',
         note: 'largest inner opening over the sampling phase, relative to the centre' });
-    metrics.push({ label: 'Eye width (at threshold)', value: jpp < ui ? `${fmtTime(ui - jpp)} (${fmtPct(1 - jpp / ui)} UI)` : 'closed' });
-    metrics.push({ label: 'Crossing jitter pk-pk / rms', value: `${fmtTime(jpp)} / ${fmtTime(jrms)}`, note: 'data-dependent (ISI) jitter at the threshold' });
-    metrics.push({ label: 'One / zero level (centre)', value: `${fmtV(c.m1)} / ${fmtV(c.m0)}` });
-    metrics.push({ label: 'Eye amplitude', value: fmtV(amp) });
+    metrics.push({ label: 'Eye width (at threshold)', num: [ui - jpp, 1 - jpp / ui], unit: ['s', ''], value: jpp < ui ? `${fmtTime(ui - jpp)} (${fmtPct(1 - jpp / ui)} UI)` : 'closed' });
+    metrics.push({ label: 'Crossing jitter pk-pk / rms', num: [jpp, jrms], unit: ['s', 's'], value: `${fmtTime(jpp)} / ${fmtTime(jrms)}`, note: 'data-dependent (ISI) jitter at the threshold' });
+    metrics.push({ label: 'One / zero level (centre)', num: [c.m1, c.m0], unit: ['V', 'V'], value: `${fmtV(c.m1)} / ${fmtV(c.m0)}` });
+    metrics.push({ label: 'Eye amplitude', num: amp, unit: 'V', value: fmtV(amp) });
     // Window of the histogram: the mean crossing at 0.5 UI, the centre at 1 UI.
     const start = cr.pc - ui / 2;
     Object.assign(info, {
@@ -808,10 +808,10 @@ function eyeAtCentre(v, dt, ui, nb, { centre, bits, crossings }) {
         for (let j = 1; j <= steps / 2 && opening(-j * ui / steps).h > 0; j++) left = -j * ui / steps;
         for (let j = 1; j <= steps / 2 && opening(j * ui / steps).h > 0; j++) right = j * ui / steps;
     }
-    metrics.push({ label: 'Eye height (centre)', value: c.h > 0 ? `${fmtV(c.h)} (${fmtPct(c.h / amp)})` : 'closed', note: 'percentage of the eye amplitude' });
-    metrics.push({ label: 'Eye height (best phase)', value: best > 0 ? `${fmtV(best)} at ${bestOff >= 0 ? '+' : ''}${fmtTime(bestOff)}` : 'closed',
+    metrics.push({ label: 'Eye height (centre)', num: [c.h, c.h / amp], unit: ['V', ''], value: c.h > 0 ? `${fmtV(c.h)} (${fmtPct(c.h / amp)})` : 'closed', note: 'percentage of the eye amplitude' });
+    metrics.push({ label: 'Eye height (best phase)', num: [best, bestOff], unit: ['V', 's'], value: best > 0 ? `${fmtV(best)} at ${bestOff >= 0 ? '+' : ''}${fmtTime(bestOff)}` : 'closed',
         note: 'largest inner opening over the sampling phase, relative to the centre' });
-    metrics.push({ label: 'Eye width (open phases)', value: c.h > 0 ? `${fmtTime(right - left)} (${fmtPct((right - left) / ui)} UI)` : 'closed',
+    metrics.push({ label: 'Eye width (open phases)', num: [right - left, (right - left) / ui], unit: ['s', ''], value: c.h > 0 ? `${fmtTime(right - left)} (${fmtPct((right - left) / ui)} UI)` : 'closed',
         note: 'span of sampling phases with an open eye, in steps of UI/64' });
     if (crossings) {
         const ph = [];
@@ -823,11 +823,11 @@ function eyeAtCentre(v, dt, ui, nb, { centre, bits, crossings }) {
             const jpp = Math.max(...ph) - Math.min(...ph);
             const mean = ph.reduce((s, x) => s + x, 0) / ph.length;
             const jrms = Math.sqrt(ph.reduce((s, x) => s + (x - mean) ** 2, 0) / ph.length);
-            metrics.push({ label: 'Crossing jitter pk-pk / rms', value: `${fmtTime(jpp)} / ${fmtTime(jrms)}`, note: 'data-dependent (ISI) jitter at the threshold' });
+            metrics.push({ label: 'Crossing jitter pk-pk / rms', num: [jpp, jrms], unit: ['s', 's'], value: `${fmtTime(jpp)} / ${fmtTime(jrms)}`, note: 'data-dependent (ISI) jitter at the threshold' });
         }
     }
-    metrics.push({ label: 'One / zero level (centre)', value: `${fmtV(c.m1)} / ${fmtV(c.m0)}` });
-    metrics.push({ label: 'Eye amplitude', value: fmtV(amp) });
+    metrics.push({ label: 'One / zero level (centre)', num: [c.m1, c.m0], unit: ['V', 'V'], value: `${fmtV(c.m1)} / ${fmtV(c.m0)}` });
+    metrics.push({ label: 'Eye amplitude', num: amp, unit: 'V', value: fmtV(amp) });
     const tc = ((centre % ui) + ui) % ui, start = tc - ui;
     const info = { thr, centre: 1, ui, crossPhase: ((tc - ui / 2) % ui + ui) % ui, centreTime: tc, start,
         heightTop: c.min1, heightBottom: c.max0, widthLeft: 1 + left / ui, widthRight: 1 + right / ui };
@@ -897,7 +897,7 @@ function eyeDelay(eye, src, dt, ui, tau) {
     const ps = ((Math.atan2(S, C) / (2 * Math.PI)) * ui + ui) % ui;
     let d = ((eye.info.crossPhase - ps) % ui + ui) % ui;
     d += Math.max(0, Math.round((tau - d) / ui)) * ui;
-    return { label: 'Delay (50 %)', value: fmtTime(d), note: 'source to receiver crossing, unwrapped with the line delay' };
+    return { label: 'Delay (50 %)', num: d, unit: 's', value: fmtTime(d), note: 'source to receiver crossing, unwrapped with the line delay' };
 }
 
 export { patternSim, eyeAnalysis, sampleLegPeriodic, firstOrderPeriodic };

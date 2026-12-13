@@ -8,7 +8,13 @@
 
 import fs from 'fs';
 import { createLine } from 'js-2d-fields';
-import { writeCsv } from './lib/png.mjs';
+
+// Columns { name: array, ... } of one length as a CSV file.
+function writeCsv(file, columns) {
+    const names = Object.keys(columns);
+    const rows = Array.from(columns[names[0]], (_, i) => names.map(k => columns[k][i]).join(','));
+    fs.writeFileSync(file, [names.join(','), ...rows].join('\n') + '\n');
+}
 
 const out = new URL('./out/', import.meta.url).pathname;
 fs.mkdirSync(out, { recursive: true });
@@ -40,7 +46,7 @@ const steady = await link.clock({
     jitter: { rj: 1e-12, djdd: 5e-12 },
 });
 console.log(`Steady-state clock, period ${(steady.period * 1e9).toFixed(3)} ns:`);
-for (const m of steady.metrics) console.log(`  ${m.label}: ${m.value}`);
+for (const m of steady.metrics) console.log(`  ${m.label}: ${m.text}`);
 for (const w of steady.warnings) console.log(`  warning: ${w}`);
 
 // A pair has both legs and the derived differential and common-mode traces.
@@ -62,7 +68,7 @@ const burst = await link.clock({
     mode: 'burst', cycles: 12,
 });
 console.log(`Burst of 12 cycles at 2 GHz (${burst.t.length} samples):`);
-for (const m of burst.metrics) console.log(`  ${m.label}: ${m.value}`);
+for (const m of burst.metrics) console.log(`  ${m.label}: ${m.text}`);
 writeCsv(out + 'clock_burst.csv', { time_s: burst.t, rx_diff: burst.traces.rxDiff, tx_diff: burst.traces.txDiff });
 
 // The link keeps its line model between runs and solves the line again only when a

@@ -3,17 +3,48 @@
   "version": "0.1.0",
   "description": "2D transmission line field solver: quasi-static and full-wave, RLGC, S-parameters, modes, fields and time-domain link simulation",
   "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ttl/js_2d_fields.git"
+  },
+  "homepage": "https://github.com/Ttl/js_2d_fields#readme",
+  "bugs": {
+    "url": "https://github.com/Ttl/js_2d_fields/issues"
+  },
+  "keywords": [
+    "transmission-line",
+    "field-solver",
+    "microstrip",
+    "stripline",
+    "coplanar-waveguide",
+    "impedance",
+    "rlgc",
+    "s-parameters",
+    "signal-integrity",
+    "eye-diagram",
+    "pcb",
+    "fem",
+    "wasm"
+  ],
   "type": "module",
   "engines": {
     "node": ">=18"
   },
   "exports": {
-    ".": "./index.js",
-    "./render": "./src/render.js",
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./render": {
+      "types": "./src/render.d.ts",
+      "default": "./src/render.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "index.d.ts",
+    "src/render.d.ts",
     "src/api/",
     "src/eye/*.js",
     "!src/eye/eye_ui.js",
@@ -54,8 +85,8 @@
     "src/wasm_solver/gmsh.js",
     "src/wasm_solver/gmsh.wasm",
     "examples/*.mjs",
-    "examples/lib/",
-    "examples/README.md"
+    "docs/package.md",
+    "src/fonts/"
   ],
   "scripts": {
     "serve": "node serve.mjs",
@@ -65,13 +96,19 @@
     "test:e2e": "node tests/run.mjs e2e",
     "test:fuzz": "node tests/run.mjs fuzz",
     "prepack": "node scripts/check_wasm.mjs",
-    "test:pack": "node tests/test_pack.mjs"
+    "test:pack": "node tests/test_pack.mjs",
+    "test:types": "node tests/test_types.mjs"
   },
   "devDependencies": {
     "cssnano": "^7.1.2",
     "esbuild": "0.27.2",
     "playwright-core": "^1.60.0",
     "postcss": "^8.5.6",
-    "postcss-cli": "^11.0.1"
+    "postcss-cli": "^11.0.1",
+    "typescript": "^7.0.2"
+  },
+  "types": "./index.d.ts",
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2"
   }
 }

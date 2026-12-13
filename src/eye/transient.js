@@ -573,28 +573,28 @@ function transientMetrics(t, traces, diff, stim, step, acCoupled, nFine) {
     }
     const rise = edgeTimes(t, v, lo, hi, 0, n);
     const dirWord = step > 0 ? 'Rise' : 'Fall';
-    m.push({ label: 'Initial level', value: fmtV(lo) });
-    m.push({ label: 'Step level', value: fmtV(hi), note: 'settled fast response to the first edge' });
+    m.push({ label: 'Initial level', num: lo, unit: 'V', value: fmtV(lo) });
+    m.push({ label: 'Step level', num: hi, unit: 'V', value: fmtV(hi), note: 'settled fast response to the first edge' });
     if (!isFinite(rise.t50)) {
         m.push({ label: 'Delay (50 %)', value: 'the receiver never crosses 50 %' });
         return out;
     }
     out.crossTime = rise.t50;
-    m.push({ label: 'Delay (50 %)', value: fmtTime(rise.t50 - src.t50) });
-    m.push({ label: `${dirWord} time 10-90 %`, value: fmtTime(rise.t1090) });
-    m.push({ label: `${dirWord} time 20-80 %`, value: fmtTime(rise.t2080) });
+    m.push({ label: 'Delay (50 %)', num: rise.t50 - src.t50, unit: 's', value: fmtTime(rise.t50 - src.t50) });
+    m.push({ label: `${dirWord} time 10-90 %`, num: rise.t1090, unit: 's', value: fmtTime(rise.t1090) });
+    m.push({ label: `${dirWord} time 20-80 %`, num: rise.t2080, unit: 's', value: fmtTime(rise.t2080) });
     const dir = Math.sign(step);
     if (stim.type === 'step') {
         let peak = -Infinity, iPeak = rise.i50;
         for (let i = rise.i50; i < n; i++) { const x = dir * (v[i] - hi); if (x > peak) { peak = x; iPeak = i; } }
         let ring = Infinity;
         for (let i = iPeak; i < n; i++) ring = Math.min(ring, dir * (v[i] - hi));
-        m.push({ label: 'Overshoot', value: fmtPct(Math.max(0, peak) / Math.abs(step)) });
-        m.push({ label: 'Ringback', value: fmtPct(Math.max(0, -ring) / Math.abs(step)) });
+        m.push({ label: 'Overshoot', num: Math.max(0, peak) / Math.abs(step), unit: '', value: fmtPct(Math.max(0, peak) / Math.abs(step)) });
+        m.push({ label: 'Ringback', num: Math.max(0, -ring) / Math.abs(step), unit: '', value: fmtPct(Math.max(0, -ring) / Math.abs(step)) });
         let iLast = -1;
         for (let i = rise.i50; i < nFine; i++) if (Math.abs(v[i] - hi) > 0.02 * Math.abs(step)) iLast = i;
-        m.push({ label: 'Settling time (2 %)', value: iLast >= nFine - 1 ? 'not settled' : fmtTime(t[Math.max(iLast + 1, rise.i50)] - rise.t50) });
-        if (acCoupled) m.push({ label: 'Level at end, relative to step', value: fmtPct((v[n - 1] - lo) / step) });
+        m.push({ label: 'Settling time (2 %)', num: t[Math.max(iLast + 1, rise.i50)] - rise.t50, unit: 's', value: iLast >= nFine - 1 ? 'not settled' : fmtTime(t[Math.max(iLast + 1, rise.i50)] - rise.t50) });
+        if (acCoupled) m.push({ label: 'Level at end, relative to step', num: (v[n - 1] - lo) / step, unit: '', value: fmtPct((v[n - 1] - lo) / step) });
         return out;
     }
     // Pulse and clock: the first falling edge after the rise.
@@ -603,18 +603,18 @@ function transientMetrics(t, traces, diff, stim, step, acCoupled, nFine) {
         let peak = -Infinity;
         const iEnd = isFinite(fall.t50) ? fall.i50 : n;
         for (let i = rise.i50; i < iEnd; i++) peak = Math.max(peak, dir * (v[i] - lo));
-        m.push({ label: 'Pulse peak', value: `${fmtV(lo + dir * peak)} (${fmtPct(peak / Math.abs(step))} of step)` });
+        m.push({ label: 'Pulse peak', num: [lo + dir * peak, peak / Math.abs(step)], unit: ['V', ''], value: `${fmtV(lo + dir * peak)} (${fmtPct(peak / Math.abs(step))} of step)` });
         if (isFinite(fall.t50)) {
-            m.push({ label: 'Width (50 %)', value: fmtTime(fall.t50 - rise.t50) });
-            m.push({ label: `${step > 0 ? 'Fall' : 'Rise'} time 10-90 %`, value: fmtTime(fall.t1090) });
-            m.push({ label: `${step > 0 ? 'Fall' : 'Rise'} time 20-80 %`, value: fmtTime(fall.t2080) });
+            m.push({ label: 'Width (50 %)', num: fall.t50 - rise.t50, unit: 's', value: fmtTime(fall.t50 - rise.t50) });
+            m.push({ label: `${step > 0 ? 'Fall' : 'Rise'} time 10-90 %`, num: fall.t1090, unit: 's', value: fmtTime(fall.t1090) });
+            m.push({ label: `${step > 0 ? 'Fall' : 'Rise'} time 20-80 %`, num: fall.t2080, unit: 's', value: fmtTime(fall.t2080) });
             let und = Infinity;
             for (let i = fall.i50; i < n; i++) und = Math.min(und, dir * (v[i] - lo));
-            m.push({ label: 'Undershoot after pulse', value: fmtPct(Math.max(0, -und) / Math.abs(step)) });
+            m.push({ label: 'Undershoot after pulse', num: Math.max(0, -und) / Math.abs(step), unit: '', value: fmtPct(Math.max(0, -und) / Math.abs(step)) });
         } else {
             m.push({ label: 'Width (50 %)', value: 'does not return below 50 %' });
         }
-        m.push({ label: 'Overshoot', value: fmtPct(Math.max(0, peak - Math.abs(step)) / Math.abs(step)) });
+        m.push({ label: 'Overshoot', num: Math.max(0, peak - Math.abs(step)) / Math.abs(step), unit: '', value: fmtPct(Math.max(0, peak - Math.abs(step)) / Math.abs(step)) });
         return out;
     }
     // Clock burst: swing of the last period.
@@ -623,8 +623,8 @@ function transientMetrics(t, traces, diff, stim, step, acCoupled, nFine) {
     const i0 = indexAt(t, tLast - 0.25 * P), i1 = indexAt(t, tLast + 0.75 * P);
     let vmax = -Infinity, vmin = Infinity;
     for (let i = i0; i < i1; i++) { vmax = Math.max(vmax, v[i]); vmin = Math.min(vmin, v[i]); }
-    if (i1 > i0) m.push({ label: 'Swing in the last period', value: fmtV(vmax - vmin) });
-    if (isFinite(fall.t50)) m.push({ label: 'First high time (50 %)', value: fmtTime(fall.t50 - rise.t50) });
+    if (i1 > i0) m.push({ label: 'Swing in the last period', num: vmax - vmin, unit: 'V', value: fmtV(vmax - vmin) });
+    if (isFinite(fall.t50)) m.push({ label: 'First high time (50 %)', num: fall.t50 - rise.t50, unit: 's', value: fmtTime(fall.t50 - rise.t50) });
     return out;
 }
 
@@ -668,9 +668,9 @@ function jitteredClock(ctx, dt0) {
         const per = rise.map((t, k) => (k + 1 < rise.length ? rise[k + 1] : rise[0] + M * dt) - t - P);
         const ppRms = (a, m = 0) => [Math.max(...a) - Math.min(...a), Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length)];
         const [tpp, trms] = ppRms(tie, mean), [ppp, prms] = ppRms(per);
-        jitterRows.push({ label: 'Rising-edge TIE pk-pk / rms', value: `${fmtTime(tpp)} / ${fmtTime(trms)}`,
+        jitterRows.push({ label: 'Rising-edge TIE pk-pk / rms', num: [tpp, trms], unit: ['s', 's'], value: `${fmtTime(tpp)} / ${fmtTime(trms)}`,
             note: 'time interval error of the receiver rising crossings against an ideal clock, this run' });
-        jitterRows.push({ label: 'Period jitter pk-pk / rms', value: `${fmtTime(ppp)} / ${fmtTime(prms)}`,
+        jitterRows.push({ label: 'Period jitter pk-pk / rms', num: [ppp, prms], unit: ['s', 's'], value: `${fmtTime(ppp)} / ${fmtTime(prms)}`,
             note: 'rising crossing to the next, against the period, this run' });
     }
     delete run.eyeSignal;
@@ -678,9 +678,9 @@ function jitteredClock(ctx, dt0) {
     const list = nominal.metrics.list.filter(m => m.label !== 'Eye height (centre)').map(m => ({ ...m,
         note: (m.note ? m.note + '; ' : '') + 'without jitter' }));
     list.push(...['Eye height (centre)', 'Eye width (at threshold)', 'Crossing jitter pk-pk / rms'].map(pick).filter(Boolean), ...jitterRows);
-    list.push({ label: 'TX jitter per edge', value: `${fmtTime(pe.rj)} rms + ${fmtTime(pe.dj)} pp`,
+    list.push({ label: 'TX jitter per edge', num: [pe.rj, pe.dj], unit: ['s', 's'], value: `${fmtTime(pe.rj)} rms + ${fmtTime(pe.dj)} pp`,
         note: `random (Rj with the PW Rj) plus dual Dirac (DjDD with the PW DDj); ${fmtTime(pe.tj)} total at BER 1e-12` });
-    list.push({ label: 'TX jitter of this run', value: `${fmtTime(peak)} largest displacement`,
+    list.push({ label: 'TX jitter of this run', num: peak, unit: 's', value: `${fmtTime(peak)} largest displacement`,
         note: `one random draw per edge over ${CLOCK_JITTER_CYCLES} cycles; the eye shows this draw, not the BER 1e-12 tails` });
     return { ...run, kind: 'steady', metrics: { list, crossTime: nominal.metrics.crossTime }, hplot: nominal.hplot,
         info: { ...run.info, jitterCycles: CLOCK_JITTER_CYCLES } };
@@ -693,8 +693,8 @@ function clockMetrics(t, v, s, P, ctx) {
     for (let i = 0; i < n; i++) { vmax = Math.max(vmax, v[i]); vmin = Math.min(vmin, v[i]); }
     const m = [];
     const out = { list: m, crossTime: NaN };
-    m.push({ label: 'Swing', value: fmtV(vmax - vmin) });
-    m.push({ label: 'High / low level', value: `${fmtV(vmax)} / ${fmtV(vmin)}` });
+    m.push({ label: 'Swing', num: vmax - vmin, unit: 'V', value: fmtV(vmax - vmin) });
+    m.push({ label: 'High / low level', num: [vmax, vmin], unit: ['V', 'V'], value: `${fmtV(vmax)} / ${fmtV(vmin)}` });
     if (!(vmax - vmin > 0)) return out;
     const mid = 0.5 * (vmax + vmin);
     // Two periods so crossings near the period boundary are found.
@@ -705,12 +705,12 @@ function clockMetrics(t, v, s, P, ctx) {
     if (!isFinite(tr) || !isFinite(tf)) return out;
     const high = tf - tr;
     out.crossTime = tr;
-    m.push({ label: 'Duty cycle', value: fmtPct(high / P) });
-    m.push({ label: 'Duty-cycle distortion', value: fmtTime(Math.abs(high - P / 2)) });
+    m.push({ label: 'Duty cycle', num: high / P, unit: '', value: fmtPct(high / P) });
+    m.push({ label: 'Duty-cycle distortion', num: Math.abs(high - P / 2), unit: 's', value: fmtTime(Math.abs(high - P / 2)) });
     const er = edgeTimes(t2, v2, vmin, vmax, Math.max(1, indexAt(t2, tr - 0.5 * P)), 2 * n);
     const ef = edgeTimes(t2, v2, vmax, vmin, indexAt(t2, tr) + 1, 2 * n);
-    if (isFinite(er.t1090)) m.push({ label: 'Rise time 10-90 / 20-80 %', value: `${fmtTime(er.t1090)} / ${fmtTime(er.t2080)}` });
-    if (isFinite(ef.t1090)) m.push({ label: 'Fall time 10-90 / 20-80 %', value: `${fmtTime(ef.t1090)} / ${fmtTime(ef.t2080)}` });
+    if (isFinite(er.t1090)) m.push({ label: 'Rise time 10-90 / 20-80 %', num: [er.t1090, er.t2080], unit: ['s', 's'], value: `${fmtTime(er.t1090)} / ${fmtTime(er.t2080)}` });
+    if (isFinite(ef.t1090)) m.push({ label: 'Fall time 10-90 / 20-80 %', num: [ef.t1090, ef.t2080], unit: ['s', 's'], value: `${fmtTime(ef.t1090)} / ${fmtTime(ef.t2080)}` });
     // Source 50 % rising time and the delay, unwrapped with the line delay estimate.
     let smin = Infinity, smax = -Infinity;
     for (let i = 0; i < n; i++) { smin = Math.min(smin, s[i]); smax = Math.max(smax, s[i]); }
@@ -721,18 +721,18 @@ function clockMetrics(t, v, s, P, ctx) {
         const tau = Math.min(...ctx.est.front) + ctx.net.pkgDelay;
         let dly = ((tr - ts) % P + P) % P;
         dly += Math.max(0, Math.round((tau - dly) / P)) * P;
-        m.push({ label: 'Delay (50 %)', value: fmtTime(dly), note: 'source to receiver, unwrapped with the line delay' });
+        m.push({ label: 'Delay (50 %)', num: dly, unit: 's', value: fmtTime(dly), note: 'source to receiver, unwrapped with the line delay' });
     }
     // Peaks against the driver rails (the source levels), and the crossings of the mid
     // level: more than two per period are non-monotonic edges (double clocking).
     if (!ctx.net.current) {
-        m.push({ label: 'Maximum / minimum', value: `${fmtV(vmax)} / ${fmtV(vmin)}` });
-        m.push({ label: 'Beyond the driver rails (above / below)', value: `${fmtV(Math.max(0, vmax - smax))} / ${fmtV(Math.max(0, smin - vmin))}`,
+        m.push({ label: 'Maximum / minimum', num: [vmax, vmin], unit: ['V', 'V'], value: `${fmtV(vmax)} / ${fmtV(vmin)}` });
+        m.push({ label: 'Beyond the driver rails (above / below)', num: [Math.max(0, vmax - smax), Math.max(0, smin - vmin)], unit: ['V', 'V'], value: `${fmtV(Math.max(0, vmax - smax))} / ${fmtV(Math.max(0, smin - vmin))}`,
             note: 'overshoot above the high source level and undershoot below the low one' });
     }
     let nCross = 0;
     for (let i = 0; i < n; i++) if ((v[i] - mid < 0) !== (v[(i + 1) % n] - mid < 0)) nCross++;
-    m.push({ label: 'Mid-level crossings per period', value: nCross <= 2 ? `${nCross} (monotonic)` : `${nCross} (non-monotonic edges: double clocking risk)` });
+    m.push({ label: 'Mid-level crossings per period', num: nCross, unit: '', value: nCross <= 2 ? `${nCross} (monotonic)` : `${nCross} (non-monotonic edges: double clocking risk)` });
     // Eye of the clock (UI = P/2): the waveform against itself shifted by one UI.
     const ui = P / 2;
     const at = (x) => {
@@ -747,9 +747,9 @@ function clockMetrics(t, v, s, P, ctx) {
         if (d < best) { best = d; tc = x; }
     }
     const vc = at(tc);
-    m.push({ label: 'Eye crossing level', value: `${fmtV(vc)} (${fmtPct((vc - vmin) / (vmax - vmin))})` });
+    m.push({ label: 'Eye crossing level', num: [vc, (vc - vmin) / (vmax - vmin)], unit: ['V', ''], value: `${fmtV(vc)} (${fmtPct((vc - vmin) / (vmax - vmin))})` });
     const ctr = tc + ui / 2;
-    m.push({ label: 'Eye height (centre)', value: fmtV(Math.abs(at(ctr) - at(ctr + ui))) });
+    m.push({ label: 'Eye height (centre)', num: Math.abs(at(ctr) - at(ctr + ui)), unit: 'V', value: fmtV(Math.abs(at(ctr) - at(ctr + ui))) });
     return out;
 }
 

@@ -54,10 +54,13 @@ const TIERS = {
         { file: 'tests/test_eye_transient.mjs', cost: 1 },
         { file: 'tests/test_stat_eye.mjs', cost: 14 },
         { file: 'tests/test_api.mjs', cost: 30 },
+        { file: 'tests/test_render.mjs', cost: 30 },
+        { file: 'tests/test_types.mjs', cost: 3 },
         { file: 'tests/test_pack.mjs', cost: 25 },
     ],
     slow: [
         { file: 'tests/test_fullwave_correctness.js', cost: 98 },
+        { file: 'tests/test_examples.mjs', cost: 55 },
         { file: 'tests/test_eye_ngspice.mjs', cost: 75 },
         { file: 'tests/test_eye_pybert.mjs', cost: 25 },
         { file: 'tests/test_eye_com.mjs', cost: 75 },

@@ -2,16 +2,15 @@
 // domain. The line model (line parameters from DC to the bandwidth a stimulus needs) is
 // solved on first use and kept; a stimulus that needs more bandwidth solves it again,
 // since the top frequency sizes the mesh.
-import { InterpolatingSweep } from '../interpolating_sweep.js';
-import { channelTableFromRows, channelLowFreq, logGrid } from '../eye/channel_grid.js';
+import { channelTableFromRows } from '../eye/channel_grid.js';
+import { runChannelSweep } from './run_sweep.js';
 import { loadFFT } from '../eye/fft.js';
 import { simulateLink } from '../eye/transient.js';
 import { requiredBandwidth } from '../eye/stimulus.js';
-import { patternBits } from '../eye/pattern.js';
-import { PACKAGES } from '../eye/network.js';
-import { PCIE_PRESETS, firFromPresetDb } from '../eye/eq.js';
+import { patternBits, PRBS_TRUNCATED } from '../eye/pattern.js';
+import { PCIE_PRESETS, REDUCED_SWING_PRESETS, firFromPresetDb } from '../eye/eq.js';
+import { PRESETS, presetConfig } from '../eye/config.js';
 
-const TABLE_PER_DECADE = 40;
 let fftPromise = null;
 
 export function makeLink({ make, adaptive, shouldStop, report, causal }, cfg) {
@@ -28,14 +27,10 @@ export function makeLink({ make, adaptive, shouldStop, report, causal }, cfg) {
         solver.plot_freq_target = fNeed;
         solver.ensure_mesh();
         const cached = await solver.solve_adaptive({ ...adaptive, certify: false, shouldStop });
-        const dc = await solver.computeAtFrequency(0, cached);
-        const fLow = channelLowFreq(fNeed, length);
-        const sw = new InterpolatingSweep(solver, cached, { tolerance });
-        const n = await sw.run(fLow, fNeed, { shouldStop });
-        if (shouldStop && shouldStop()) throw new DOMException('The solve was aborted.', 'AbortError');
-        const warnings = report([...(cached.warnings || []), ...(dc.warnings || []), ...(sw.warnings || [])]);
-        ch = { table: channelTableFromRows([{ freq: 0, result: dc }, ...sw.buildResults(logGrid(fLow, fNeed, TABLE_PER_DECADE))]),
-            fMax: fNeed, solves: n + 1, warnings };
+        const sw = await runChannelSweep(solver, cached, { fNeed, length, tolerance, shouldStop });
+        if (sw.stopped) throw new DOMException('The solve was aborted.', 'AbortError');
+        const warnings = report([...(cached.warnings || []), ...sw.warnings]);
+        ch = { table: channelTableFromRows(sw.rows), fMax: fNeed, solves: sw.solves, warnings };
         return ch;
     };
     const run = async (stimulus, extra = {}) => {
@@ -44,7 +39,10 @@ export function makeLink({ make, adaptive, shouldStop, report, causal }, cfg) {
         fftPromise ??= loadFFT();
         const r = simulateLink(table, { length, network, stimulus, samplesPerEdge: extra.samplesPerEdge ?? 16, span: extra.span ?? 0,
             causal, txEq: extra.txEq ?? null, rxEq: extra.rxEq ?? null, statEye: extra.statEye ?? null }, await fftPromise);
-        r.metrics = r.metrics.list ?? r.metrics;
+        // value: the number in SI units (an array for a metric of several quantities),
+        // null for a metric that is only text. text: as the app shows it.
+        r.metrics = (r.metrics.list ?? r.metrics).map(m => ({ label: m.label, value: m.num ?? null, unit: m.unit ?? null, text: m.value, note: m.note ?? null }));
+        r.metric = (label) => r.metrics.find(m => m.label === label || m.label.startsWith(label)) || null;
         return r;
     };
     const edges = (o) => ({ vLow: o.vLow ?? 0, vHigh: o.vHigh ?? 1, tr: o.tr ?? 35e-12, tf: o.tf ?? o.tr ?? 35e-12,
@@ -66,7 +64,7 @@ export function makeLink({ make, adaptive, shouldStop, report, causal }, cfg) {
             const stimulus = { ...edges(o), type: 'pattern', bitRate: o.bitRate, bits: patternBits({ pattern: o.pattern ?? 'prbs7', bits: o.bits, nbits: o.nbits }),
                 jitter: jitter(o.jitter) };
             let txEq = null;
-            if (o.txEq?.auto) txEq = { auto: true };
+            if (o.txEq?.auto) txEq = o.txEq.reducedSwing ? { auto: true, presets: REDUCED_SWING_PRESETS } : { auto: true };
             else if (o.txEq?.preset) {
                 if (!PCIE_PRESETS[o.txEq.preset]) throw new TypeError(`Unknown TX preset "${o.txEq.preset}".`);
                 stimulus.fir = firFromPresetDb(...PCIE_PRESETS[o.txEq.preset]); txEq = { name: o.txEq.preset };
@@ -76,19 +74,34 @@ export function makeLink({ make, adaptive, shouldStop, report, causal }, cfg) {
     };
 }
 
-// Interface presets: { network, pattern } to spread into line.link() and link.pattern().
-const pcie = (bitRate, tr, [rj, djdd, pwRj, pwDj], [eh, ew], tx, rxPkg, extra) => ({
-    network: { driver: { type: 'voltage', rs: 50 }, termination: { type: 'r', rt: 50 }, tx: { ac: true, c: 220e-9 },
-        padTx: PACKAGES[tx].pad, padRx: PACKAGES[rxPkg].pad, pkgTx: { ...PACKAGES[tx].model }, pkgRx: { ...PACKAGES[rxPkg].model } },
-    pattern: { bitRate, pattern: 'prbs15', vLow: 0, vHigh: 0.804, tr, tf: tr, edgeDef: '10-90', shape: 'gauss',
-        jitter: { rj, djdd, pwRj, pwDj }, txEq: { auto: true }, statEye: { ber: 1e-12, offsets: [-0.1, -0.05, 0, 0.05, 0.1], mask: { eh, ew } }, ...extra },
-});
-const PRESETS = {
-    pcie5: () => pcie(32e9, 10.94e-12, [0.276e-12, 1.875e-12, 0.27e-12, 2.5e-12], [15e-3, 0.3], 'pcie32Root', 'pcie32NonRoot', {
-        rxEq: { ctle: { auto: true, adcMin: -15, adcMax: -5, order: 2, fz1: 450e6, fp2: 9.5e9, fp3: 28e9 }, dfeTaps: 3, dfeLimits: [{ rel: 0.8 }, 20e-3, 20e-3] } }),
-};
+// Interface presets, from the tables the Eye tab of the app fills its inputs from.
+export const LINK_PRESETS = Object.keys(PRESETS);
 
+/**
+ * Typical values of an interface: { name, differential, network, stimulus, pulse |
+ * step | clock | pattern }. Spread `network` into line.link() and pass the stimulus
+ * options to the link method named by `stimulus`.
+ */
 export function linkPreset(name) {
-    if (!PRESETS[name]) throw new TypeError(`Unknown link preset "${name}". Available: ${Object.keys(PRESETS).join(', ')}.`);
-    return PRESETS[name]();
+    const p = presetConfig(name);
+    if (!p) throw new TypeError(`Unknown link preset "${name}". Available: ${LINK_PRESETS.join(', ')}.`);
+    const { network: n, stimulus: s, txEq, rxEq, statEye, samplesPerEdge } = p.config;
+    const { term, driver, rs, rout, vcm, ...rest } = n;
+    const network = { driver: { type: driver, rs, rout, vcm }, termination: term, ...rest };
+    const o = { vLow: s.vLow, vHigh: s.vHigh, tr: s.tr, tf: s.tf, edgeDef: s.edgeDef, shape: s.shape, skew: s.skew, samplesPerEdge };
+    if (s.jitter) o.jitter = s.jitter;
+    if (s.type === 'pulse') o.width = s.width;
+    if (s.type === 'clock') Object.assign(o, { freq: s.clockFreq, duty: s.duty, mode: s.steady ? 'steady' : 'burst', cycles: s.cycles });
+    if (s.type === 'pattern') {
+        const v = p.values;
+        Object.assign(o, { bitRate: s.bitRate, pattern: v['eye-pattern'], rxEq, statEye });
+        if (v['eye-pattern'] === 'custom') o.bits = v['eye-bits'];
+        if (PRBS_TRUNCATED.has(v['eye-pattern'])) o.nbits = Math.round(parseFloat(v['eye-nbits']));
+        const tx = v['eye-txeq'];
+        if (tx === 'auto') o.txEq = { auto: true };
+        else if (tx === 'auto-rs') o.txEq = { auto: true, reducedSwing: true };
+        else if (tx === 'db') o.txEq = { preshoot: parseFloat(v['eye-preshoot']), deemphasis: parseFloat(v['eye-deemph']) };
+        else if (PCIE_PRESETS[tx]) o.txEq = { preset: tx };
+    }
+    return { name, differential: p.differential, network, stimulus: s.type, [s.type]: o };
 }

@@ -21,8 +21,8 @@ try {
     fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name: 'pack-test', type: 'module', private: true }));
     run('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', path.join(dir, packed.filename)], app);
     const pkg = path.join(app, 'node_modules', packed.name);
-    // Quasi-static and full-wave (gmsh) through the classes, then the render module.
-    const out1 = run('node', [path.join(pkg, 'examples', '01_predefined_classes.mjs')], app);
+    // Quasi-static and full-wave (gmsh) through createLine, then the render module.
+    const out1 = run('node', [path.join(pkg, 'examples', '01_basic_lines.mjs')], app);
     if (!/Coax at 20 GHz: Z0 49\.\d+ ohm/.test(out1)) throw new Error('Example 01 output not as expected:\n' + out1);
     const out9 = run('node', [path.join(pkg, 'examples', '09_plots.mjs')], app);
     if (!/Wrote \d+ files/.test(out9)) throw new Error('Example 09 output not as expected:\n' + out9);

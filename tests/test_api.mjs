@@ -1,7 +1,9 @@
 // The package entry point (createLine and what hangs off it), imported by package name
 // so the exports map is exercised too.
 import assert from 'assert';
-import { createLine, sweepParameter, linkPreset, InvalidGeometryError, MicrostripSolver, LINE_DEFAULTS } from 'js-2d-fields';
+import fs from 'fs';
+import { createLine, sweepParameter, linkPreset, LINK_PRESETS, InvalidGeometryError, MicrostripSolver, LINE_DEFAULTS } from 'js-2d-fields';
+import { PRESETS, INPUT_DEFAULTS } from '../src/eye/config.js';
 import { plotGeometry, plotField } from 'js-2d-fields/render';
 
 let failed = 0;
@@ -145,13 +147,72 @@ await test('parameter sweep keeps going over a bad point', async () => {
     assert(rows[0].result.info.certificate && !rows[2].result.info.certificate, 'error estimate on the first point only');
 });
 
-await test('link: pulse and preset', async () => {
+await test('link: pulse with numeric metrics', async () => {
     const link = createLine(ms, { log: 'silent' }).link({ length: 0.05 });
     const r = await link.pulse({ width: 200e-12, tr: 40e-12 });
     assert(r.t.length > 100 && link.channel.solves > 3 && Array.isArray(r.metrics));
+    // Delay of 50 mm at eps_eff about 3.3: roughly 300 ps.
+    const d = r.metric('Delay');
+    assert(d.unit === 's' && d.value > 250e-12 && d.value < 350e-12 && /ps$/.test(d.text), JSON.stringify(d));
+    const w = r.metric('Width (50 %)');
+    near(w.value, 200e-12, 0.1, 'pulse width');
+});
+
+await test('link presets come from the tables of the Eye tab', async () => {
+    assert.deepStrictEqual(LINK_PRESETS, Object.keys(PRESETS));
+    for (const name of LINK_PRESETS) {
+        const p = linkPreset(name);
+        assert(p[p.stimulus] && p.network.termination.type, name);
+    }
     const p = linkPreset('pcie5');
-    assert(p.pattern.bitRate === 32e9 && p.network.pkgTx);
+    assert(p.differential && p.stimulus === 'pattern' && p.pattern.bitRate === 32e9 && p.pattern.pattern === 'prbs15');
+    near(p.pattern.tr, 10.94e-12, 1e-9, 'tr'); near(p.network.tx.c, 220e-9, 1e-9, 'AC cap');
+    assert(p.pattern.rxEq.ctle.order === 2 && p.pattern.rxEq.dfeTaps === 3 && p.pattern.rxEq.dfeLimits[0].rel === 0.8);
+    near(p.pattern.statEye.mask.eh, 15e-3, 1e-9, 'mask');
+    assert(p.network.pkgTx.z0 === 38.8 && linkPreset('lvds').network.driver.type === 'current');
     assert.throws(() => linkPreset('usb9'), /Unknown link preset/);
+    // The input values a preset is read over are the ones the page starts with.
+    const html = fs.readFileSync(new URL('../src/field_solver.html', import.meta.url), 'utf8');
+    for (const [id, v] of Object.entries(INPUT_DEFAULTS)) {
+        const tag = html.match(new RegExp(`<(input|select)[^>]*id="${id}"[^>]*>`));
+        assert(tag, `input ${id} not on the page`);
+        let page;
+        if (tag[1] === 'select') {
+            const block = html.slice(tag.index, html.indexOf('</select>', tag.index));
+            page = (block.match(/<option[^>]*value="([^"]*)"[^>]*selected/) || block.match(/<option[^>]*value="([^"]*)"/))[1];
+        } else if (/type="checkbox"/.test(tag[0])) page = / checked/.test(tag[0]);
+        else page = (tag[0].match(/value="([^"]*)"/) || [, ''])[1];
+        assert.strictEqual(v, page, `default of ${id}`);
+    }
+});
+
+await test('link: a preset runs', async () => {
+    const p = linkPreset('lvcmos33');
+    const link = createLine(ms, { log: 'silent' }).link({ length: 0.05, ...p.network });
+    const r = await link.clock(p.clock);
+    near(r.metric('Swing').value, 3.3, 0.6, 'swing into an open end');
+});
+
+await test('defaults equal the app defaults', () => {
+    // The app keeps its defaults in display units, the unit in a comment on the line.
+    const src = fs.readFileSync(new URL('../src/app_solver.js', import.meta.url), 'utf8');
+    const block = src.slice(src.indexOf('const DEFAULT_SETTINGS = {'), src.indexOf('// Eye tab (SI numbers'));
+    const app = {};
+    for (const m of block.matchAll(/^\s*(\w+):\s*([^,]+),\s*(?:\/\/\s*(mm|\u03bcm)?.*)?$/gm)) {
+        const raw = m[2].trim(), scale = m[3] === 'mm' ? 1e-3 : m[3] ? 1e-6 : 1;
+        app[m[1]] = /^'/.test(raw) ? raw.slice(1, -1) : raw === 'NaN' ? undefined : raw === 'true' ? 1 : Number(raw) * scale;
+    }
+    let compared = 0;
+    for (const [key, want] of Object.entries(LINE_DEFAULTS)) {
+        if (key === 'custom_overrides') continue;
+        assert(key in app, `${key} is not an app setting`);
+        const got = app[key];
+        if (typeof want === 'boolean') assert.strictEqual(!!got, want, key);
+        else if (typeof want === 'number') assert(Math.abs(got - want) <= 1e-12 * Math.abs(want), `${key}: app ${got}, package ${want}`);
+        else assert.strictEqual(got, want, key);
+        compared++;
+    }
+    assert(compared > 70, `${compared} keys compared`);
 });
 
 await test('abort', async () => {

@@ -45,9 +45,9 @@
 //   (same cases and output, the cases spread over worker threads)
 // Reproduce a flagged case: rerun with the same N and seed (generation is deterministic;
 
-import { MicrostripSolver } from '../src/microstrip.js';
-import { BroadsideStriplineSolver } from '../src/broadside_stripline.js';
-import { CustomGeometrySolver } from '../src/custom_geometry.js';
+import { buildSolverFromParams } from '../src/solver_factory.js';
+import { resolveLineParams } from '../src/api/defaults.js';
+import { createLine } from '../src/api/line.js';
 
 // Run settings from the command line [N] [seed] [threshold%] [R-threshold%], and
 // ONLY=4,11, which solves just those case indices (the others are drawn and skipped).
@@ -496,101 +496,45 @@ export function randomCustomSpec(rng) {
     return spec;
 }
 
-// --- Build solver options for a spec on a backend (mirrors app_solver.updateGeometry) ---
-function addCommon(o, spec) {
-    if (spec.use_sm) {
-        o.use_sm = true;
-        o.sm_t_sub = spec.sm_t_sub; o.sm_t_trace = spec.sm_t_trace; o.sm_t_side = spec.sm_t_side;
-        o.sm_er = spec.sm_er; o.sm_tand = spec.sm_tand;
+// The flat parameters of a spec (solver_factory.buildSolverFromParams, createLine): the
+// spec keys are the factory's, apart from the few mapped here.
+export function specParams(spec, backend) {
+    const p = { ...spec, type: spec.tl,
+        backend: backend === 'triangular' ? 'fullwave' : 'quasistatic' };
+    // Keys of the fuzzers' own bookkeeping, and the ones mapped below.
+    for (const k of ['tl', 'tags', 'text', 'thick_plating', 'use_causal', 'freq', 'bs_gnd_thickness', 'desc',
+        'enclosure_style', 'sm_style', 'scale', 'ms']) delete p[k];
+    if (spec.tl === 'custom') {
+        return { type: 'custom', backend: p.backend, geometry: spec.text, sigma: spec.sigma, rq: spec.rq,
+            plating_thick_corners: !!spec.thick_plating };
     }
-    if (spec.use_top_diel) { o.top_diel_h = spec.top_diel_h; o.top_diel_er = spec.top_diel_er; o.top_diel_tand = spec.top_diel_tand; }
-    if (spec.use_gnd_cut) { o.gnd_cut_width = spec.gnd_cut_w; o.gnd_cut_sub_h = spec.gnd_cut_h; }
-    if (spec.use_enclosure) {
-        o.enclosure_width = spec.enclosure_width;
-        if (o.enclosure_height === undefined) o.enclosure_height = spec.enclosure_height;
-        const lr = spec.use_side_gnd ? 'gnd' : 'open';
-        const top = spec.use_top_gnd ? 'gnd' : (o.boundaries ? o.boundaries[2] : 'open');
-        const bot = o.boundaries ? o.boundaries[3] : 'gnd';
-        o.boundaries = [lr, lr, top, bot];
-    }
-    if (spec.use_plating) o.plating = { sigma: spec.plating_sigma, thickness: spec.plating_t, rq: spec.plating_rq ?? 0,
-        top: spec.plating_top ?? true, sides: spec.plating_sides ?? true, bottom: spec.plating_bottom ?? false,
-        thick_corners: spec.plating_thick_corners ?? true };
+    if (spec.bs_gnd_thickness) p.gnd_thickness = spec.bs_gnd_thickness;
+    if (spec.tl === 'broadside_stripline') delete p.use_top_gnd;
+    return p;
 }
 
+// The solver of a spec on a backend, built the way the app builds it.
 export function buildSolver(spec, backend) {
-    if (spec.tl === 'custom') {
-        // The app's custom-geometry options (solver_factory.buildSolverFromParams).
-        const s = new CustomGeometrySolver({ text: spec.text, sigma_cond: spec.sigma, freq: spec.freq, rq: spec.rq,
-            thick_plating: spec.thick_plating, mesh_backend: backend, nx: 30, ny: 30 });
-        s.use_causal_materials = !!spec.use_causal;
-        return s;
-    }
-    if (spec.tl === 'broadside_stripline') {
-        const o = {
-            trace_width: spec.bs_w, trace_thickness: spec.bs_t, x_offset: spec.bs_x_offset, sigma_cond: spec.bs_sigma,
-            h_bottom: spec.bs_h_bottom, er_bottom: spec.bs_er_bottom, tand_bottom: spec.bs_tand_bottom,
-            h_middle: spec.bs_h_middle, er_middle: spec.bs_er_middle, tand_middle: spec.bs_tand_middle,
-            h_top: spec.bs_h_top, er_top: spec.bs_er_top, tand_top: spec.bs_tand_top,
-            freq: spec.freq, rq: spec.rq, boundaries: ['open', 'open', 'gnd', 'gnd'], mesh_backend: backend,
-            nx: 30, ny: 30,   // coarse initial grid (matches the app) so adaptive refinement has headroom
-        };
-        if (spec.use_enclosure) { o.enclosure_width = spec.enclosure_width; if (spec.use_side_gnd) o.boundaries = ['gnd', 'gnd', 'gnd', 'gnd']; }
-        // Ground thickness other than the solver default (set by fuzz_fullwave_self.js).
-        if (spec.bs_gnd_thickness) o.gnd_thickness = spec.bs_gnd_thickness;
-        if (spec.use_plating) o.plating = { sigma: spec.plating_sigma, thickness: spec.plating_t, rq: spec.plating_rq ?? 0,
-        top: spec.plating_top ?? true, sides: spec.plating_sides ?? true, bottom: spec.plating_bottom ?? false,
-        thick_corners: spec.plating_thick_corners ?? true };
-        const s = new BroadsideStriplineSolver(o);
-        s.use_causal_materials = !!spec.use_causal;
-        return s;
-    }
-    const base = {
-        trace_width: spec.w, substrate_height: spec.h, trace_thickness: spec.t, gnd_thickness: spec.gnd_thickness,
-        epsilon_r: spec.er, tan_delta: spec.tand, sigma_cond: spec.sigma, freq: spec.freq, rq: spec.rq,
-        mesh_backend: backend,
-        nx: 30, ny: 30,   // coarse initial grid (matches the app) so adaptive refinement has headroom
-    };
-    const o = { ...base };
-    if (spec.trace_spacing) o.trace_spacing = spec.trace_spacing;
-    if (spec.tl.includes('gcpw')) {
-        o.boundaries = ['open', 'open', 'open', 'gnd']; o.use_coplanar_gnd = true; o.gap = spec.gap; o.via_gap = spec.via_gap; o.use_vias = true;
-        if (spec.gnd_width) o.coplanar_gnd_width = spec.gnd_width;
-    }
-    else if (spec.tl.includes('stripline')) {
-        o.epsilon_r_top = spec.er_top; o.tan_delta_top = spec.tand_top; o.boundaries = ['open', 'open', 'gnd', 'gnd'];
-        o.enclosure_height = spec.stripline_top_h - (spec.use_top_diel ? spec.top_diel_h : 0);
-    }
-    else o.boundaries = ['open', 'open', 'open', 'gnd'];
-    addCommon(o, spec);
-    const s = new MicrostripSolver(o);
-    s.use_causal_materials = !!spec.use_causal;
+    const { gnd_thickness, ...user } = specParams(spec, backend);
+    const p = resolveLineParams(user);
+    const errors = [];
+    const s = buildSolverFromParams({ ...p, freq: spec.freq, nx: 30, ny: 30, use_causal_materials: !!spec.use_causal,
+        solver_options: gnd_thickness !== undefined ? { gnd_thickness } : {} }, (m) => errors.push(m));
+    if (!s) throw new Error(errors.join('\n').replace(/^ERROR: /, ''));
     return s;
 }
 
 async function solveOn(spec, backend) {
-    const log = console.log;
-    console.log = () => {};
     try {
-        const s = buildSolver(spec, backend);
-        // The quasi-static solver has no dispersion: the full-wave side is compared in
-        // the static impedance definition, not the app's power-current default.
-        s.z0_definition = 'static';
-        // Mirror the app's adaptive controls (src/app_solver.js) so the fuzzer measures
-        // real app behaviour, not an unrefined coarse grid. Without these the rectilinear
-        // backend inherited nx=300 (a >90k-node initial grid that exceeds the 20k budget →
-        // zero refinement) and min_converged_passes=1 (stops at the first stably-wrong pass),
-        // which manufactured spurious QS-vs-FW discrepancies on tight differential gaps.
-        let r = await s.solve_adaptive({
-            max_iters: 10, energy_tol: 0.01, param_tol: 0.05, max_nodes: 20000, min_converged_passes: 2,
-        });
-        // Causal materials: solve_adaptive refines the mesh with NON-causal er, so — exactly as
-        // the app does (app_solver.runSimulation re-evaluates the solve point through
-        // computeAtFrequency when use_causal_materials is set) — re-evaluate at the solve
-        // frequency to apply the Djordjevic-Sarkar model. This applies the SAME er(f) shift to
-        // both backends (rectilinear re-solves Laplace with the causal er; triangular re-runs
-        // solveAt → _applyMaterials), keeping the cross-backend comparison fair.
-        if (spec.use_causal) r = await s.computeAtFrequency(s.freq, r);
+        // Through the package entry point with the app's adaptive defaults (10 passes,
+        // 1 % tolerance, 20k nodes, 2 converged passes), so the fuzzer measures what the
+        // app and scripts get. The quasi-static solver has no dispersion: the full-wave
+        // side is compared in the static impedance definition, not the power-current
+        // default. With causal materials both backends are evaluated at the solve
+        // frequency with the same er(f).
+        const line = createLine(specParams(spec, backend), { z0Definition: 'static', causal: !!spec.use_causal, log: 'silent' });
+        const r = await line.solve(spec.freq);
+        const s = { meshQuality: r.info.meshQuality };
         // Compare every mode the backend returns: single-ended → [single]; differential →
         // [odd, even], in that fixed order from the shared FieldSolver2D path on both backends.
         return {
@@ -607,8 +551,6 @@ async function solveOn(spec, backend) {
         };
     } catch (e) {
         return { error: e.message || String(e) };
-    } finally {
-        console.log = log;
     }
 }
 

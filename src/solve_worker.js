@@ -39,7 +39,8 @@
 // (a plot) starts stopped. The worker only sees the message between WASM calls.
 
 import { buildSolverFromParams, validateParams } from './solver_factory.js';
-import { InterpolatingSweep, createInterpolatingSweep } from './interpolating_sweep.js';
+import { InterpolatingSweep } from './interpolating_sweep.js';
+import { runFrequencySweep, runChannelSweep, CHANNEL_TABLE_PER_DECADE as EYE_TABLE_PER_DECADE } from './api/run_sweep.js';
 import { channelLowFreq, logGrid } from './eye/channel_grid.js';
 import { hasConductiveDielectric } from './conductive_dielectric.js';
 
@@ -233,116 +234,73 @@ async function jobSimulate({ params, frequencies, opts }) {
     post({ id: currentId, type: 'partial', fields: liveFields,
            sweepResults: stripSweep(sweepResults) });
 
-    const fMax = maxFreq;
     const nonZeroFreqs = frequencies.filter(f => f > 0);
-    const fMinNonZero = nonZeroFreqs.length > 0 ? Math.min(...nonZeroFreqs) : 0;
-    const useInterpolation = opts.useInterpolation
-        && solver.allow_interp_sweep !== false
-        && nonZeroFreqs.length > 1
-        && fMax > fMinNonZero;
+    const tolerance = opts.interpTolerance;
+    const SWEEP_START = MESH_FRACTION, EST_TOTAL_POINTS = EST_SWEEP_POINTS, POINT_CAP = 0.9;
+    const setSweep = (frac, text) =>
+        progress(SWEEP_START + (1 - SWEEP_START) * Math.max(0, Math.min(1, frac)), text);
+    let refineErr0 = null, lastErrFrac = 0, lastFinalErr = null;
+    const postWarnings = (result) => {
+        if (result && result.warnings) post({ id: currentId, type: 'warnings', warnings: result.warnings });
+    };
 
-    let sweepWarnings = null;
-    let keptSweep = null;
-
-    if (useInterpolation) {
-        const tolerance = opts.interpTolerance;
-        const hasDC = frequencies.includes(0);
-        if (hasDC) {
-            // The DC row is solved on its own, its notes (the ground-spreading one, which
-            // only the lowest frequencies get) reach the log like a discrete sweep's.
-            const dcResult = await solver.computeAtFrequency(0, cachedResults);
-            if (dcResult && dcResult.warnings)
-                post({ id: currentId, type: 'warnings', warnings: dcResult.warnings });
-            sweepResults.push({ freq: 0, result: dcResult });
-        }
-        log(`Interpolating sweep (tolerance ${(tolerance * 100)}%)...`);
-
-        const sweep = createInterpolatingSweep(solver, cachedResults, { tolerance });
-
-        const SWEEP_START = MESH_FRACTION, EST_TOTAL_POINTS = EST_SWEEP_POINTS, POINT_CAP = 0.9;
-        const setSweep = (frac, text) =>
-            progress(SWEEP_START + (1 - SWEEP_START) * Math.max(0, Math.min(1, frac)), text);
-        let refineErr0 = null, lastErrFrac = 0, lastFinalErr = null;
-
-        const nSamples = await sweep.run(fMinNonZero, fMax, {
-            onProgress: (info) => {
-                const pointFloor = Math.min(POINT_CAP, info.totalSamples / EST_TOTAL_POINTS);
-                if (info.phase === 'initial') {
-                    setSweep(pointFloor, `Solving initial points ${info.pointsComputed}/${info.initialPoints}`);
-                } else {
-                    const tol = info.tolerance, err = info.maxError;
-                    if (info.final && isFinite(err)) {
-                        lastFinalErr = err;
-                        if (refineErr0 === null && err > tol) refineErr0 = err;
-                        if (err <= tol) {
-                            lastErrFrac = 1;
-                        } else if (refineErr0 !== null && refineErr0 > tol) {
-                            const num = Math.log10(refineErr0) - Math.log10(err);
-                            const den = Math.log10(refineErr0) - Math.log10(tol);
-                            if (den > 0) lastErrFrac = Math.max(0, Math.min(1, num / den));
-                        }
+    // The sweep itself is shared with the package entry point (api/run_sweep.js). The
+    // callbacks report progress, warnings and partial results to the page.
+    const sw = await runFrequencySweep(solver, cachedResults, frequencies, {
+        interpolate: opts.useInterpolation, tolerance, have: sweepResults, shouldStop,
+        onStart: ({ interpolated }) => log(interpolated
+            ? `Interpolating sweep (tolerance ${(tolerance * 100)}%)...`
+            : `Calculating frequency sweep (${frequencies.length} points)...`),
+        onDc: postWarnings,
+        onInterp: (info, sweep, dc) => {
+            const pointFloor = Math.min(POINT_CAP, info.totalSamples / EST_TOTAL_POINTS);
+            if (info.phase === 'initial') {
+                setSweep(pointFloor, `Solving initial points ${info.pointsComputed}/${info.initialPoints}`);
+            } else {
+                const tol = info.tolerance, err = info.maxError;
+                if (info.final && isFinite(err)) {
+                    lastFinalErr = err;
+                    if (refineErr0 === null && err > tol) refineErr0 = err;
+                    if (err <= tol) {
+                        lastErrFrac = 1;
+                    } else if (refineErr0 !== null && refineErr0 > tol) {
+                        const num = Math.log10(refineErr0) - Math.log10(err);
+                        const den = Math.log10(refineErr0) - Math.log10(tol);
+                        if (den > 0) lastErrFrac = Math.max(0, Math.min(1, num / den));
                     }
-                    const maxIt = info.maxIterations || 8;
-                    const within = info.midpointsTotal > 0
-                        ? Math.min(1, info.midpointsDone / info.midpointsTotal) : 1;
-                    const bandLo = Math.min(1, (info.iteration - 1) / maxIt);
-                    const bandHi = Math.min(1, info.iteration / maxIt);
-                    const iterFloor = bandLo + (bandHi - bandLo) * within;
-                    const convFrac = Math.max(lastErrFrac, iterFloor * 0.9) * 0.98;
-                    const errPart = lastFinalErr !== null ? ` · error ${(lastFinalErr * 100).toFixed(3)}%` : '';
-                    setSweep(Math.max(pointFloor, convFrac), `${info.totalSamples} points solved${errPart}`);
                 }
-                if (info.iteration > 0) {
-                    const dc = hasDC ? sweepResults.find(r => r.freq === 0) : null;
-                    const live = dc ? [dc, ...sweep.buildResults(nonZeroFreqs)]
-                                    : sweep.buildResults(nonZeroFreqs);
-                    live.sort((a, b) => a.freq - b.freq);
-                    post({ id: currentId, type: 'partial', sweepResults: stripSweep(live) });
-                }
-            },
-            shouldStop,
-        });
-
-        if (!stopRequested) {
-            const interpResults = sweep.buildResults(nonZeroFreqs);
-            const dc = hasDC ? sweepResults.find(r => r.freq === 0) : null;
-            sweepResults = dc ? [dc, ...interpResults] : interpResults;
-            log(`Interpolating sweep: ${nSamples + (hasDC ? 1 : 0)} exact solves for ${frequencies.length} output points`);
-            keptSweep = { sweep, dc, range: [fMinNonZero, fMax] };
-        }
-        sweepWarnings = sweep.warnings || null;
-    } else {
-        log(`Calculating frequency sweep (${frequencies.length} points)...`);
-        for (let i = 0; i < frequencies.length; i++) {
-            const freq = frequencies[i];
-            if (freq === maxFreq) continue;
-            // Hand the worker's event loop a turn so the pending `stop` message
-            // is actually delivered. `stop` arrives as a message and nothing in
-            // this loop yields to the task queue on its own: the FDM backend's
-            // only yield lives inside solve_adaptive, and TriBackend.solveAt is
-            // synchronous.  Without this the flag is not read until the whole
-            // sweep has finished, and Stop silently does nothing. (The
-            // interpolating branch is safe sweep.run yields once per exact
-            // solve.)
-            await new Promise(r => setTimeout(r, 0));
-            // No log line here: the main thread prints "Simulation stopped by
-            // user" for every stopped job, from the `stopped` flag in the
-            // reply.
-            if (stopRequested) break;
-
-            const result = await solver.computeAtFrequency(freq, cachedResults);
-            if (result && result.warnings)
-                post({ id: currentId, type: 'warnings', warnings: result.warnings });
-            sweepResults.push({ freq, result });
-
-            progress(MESH_FRACTION + (i + 1) / frequencies.length * (1 - MESH_FRACTION),
-                     `Frequency sweep: ${i + 1}/${frequencies.length} (${(freq / 1e9).toFixed(2)} GHz)`);
-
-            if (i % 10 === 0) {
-                const live = sweepResults.slice().sort((a, b) => a.freq - b.freq);
+                const maxIt = info.maxIterations || 8;
+                const within = info.midpointsTotal > 0
+                    ? Math.min(1, info.midpointsDone / info.midpointsTotal) : 1;
+                const bandLo = Math.min(1, (info.iteration - 1) / maxIt);
+                const bandHi = Math.min(1, info.iteration / maxIt);
+                const iterFloor = bandLo + (bandHi - bandLo) * within;
+                const convFrac = Math.max(lastErrFrac, iterFloor * 0.9) * 0.98;
+                const errPart = lastFinalErr !== null ? ` · error ${(lastFinalErr * 100).toFixed(3)}%` : '';
+                setSweep(Math.max(pointFloor, convFrac), `${info.totalSamples} points solved${errPart}`);
+            }
+            if (info.iteration > 0) {
+                const live = dc ? [dc, ...sweep.buildResults(nonZeroFreqs)] : sweep.buildResults(nonZeroFreqs);
+                live.sort((a, b) => a.freq - b.freq);
                 post({ id: currentId, type: 'partial', sweepResults: stripSweep(live) });
             }
-        }
+        },
+        onPoint: (row, i, rows) => {
+            postWarnings(row.result);
+            progress(MESH_FRACTION + (i + 1) / frequencies.length * (1 - MESH_FRACTION),
+                     `Frequency sweep: ${i + 1}/${frequencies.length} (${(row.freq / 1e9).toFixed(2)} GHz)`);
+            if (i % 10 === 0) {
+                const live = rows.slice().sort((a, b) => a.freq - b.freq);
+                post({ id: currentId, type: 'partial', sweepResults: stripSweep(live) });
+            }
+        },
+    });
+    sweepResults = sw.rows;
+    const sweepWarnings = (sw.sweep && sw.sweep.warnings) || null;
+    let keptSweep = null;
+    if (sw.interpolated && !sw.stopped) {
+        log(`Interpolating sweep: ${sw.solves} exact solves for ${frequencies.length} output points`);
+        keptSweep = { sweep: sw.sweep, dc: sw.dc, range: sw.range };
     }
 
     sweepResults.sort((a, b) => a.freq - b.freq);
@@ -425,7 +383,6 @@ function jobSetZ0Definition({ def }) {
 
 // Eye channel
 
-const EYE_TABLE_PER_DECADE = 40;
 
 // Line parameters for the Eye tab, as sweep rows from DC to (at least) fNeed.
 // mode 'reuse': the kept solve of simulate job `job`, extended downwards on its mesh
@@ -494,19 +451,15 @@ async function jobEyeChannel({ mode, job, params, fNeed, length, interpTolerance
             `Channel mesh pass ${info.iteration}/${params.max_iters}`);
     });
     if (stopRequested) return { stopped: true };
-    const warnings = [];
-    const dc = await solver.computeAtFrequency(0, cached);
-    if (dc && dc.warnings) warnings.push(...dc.warnings);
-    const sweep = new InterpolatingSweep(solver, cached, { tolerance: interpTolerance });
-    const n = await sweep.run(fLow, fNeed, {
+    const ch = await runChannelSweep(solver, cached, {
+        fNeed, length, tolerance: interpTolerance, shouldStop,
         onProgress: (info) => progress(MESH_FRACTION + (1 - MESH_FRACTION) * Math.min(0.95, info.totalSamples / EST_SWEEP_POINTS),
             `Channel sweep: ${info.totalSamples} points`),
-        shouldStop,
     });
-    if (stopRequested) return { stopped: true };
-    if (sweep.warnings) warnings.push(...sweep.warnings);
-    log(`Channel sweep: ${n + 1} exact solves from DC to ${fmtFreq(fNeed)} (interpolating, tolerance ${(100 * interpTolerance).toPrecision(3)} %).`);
-    const rows = stripSweep([{ freq: 0, result: dc }, ...sweep.buildResults(logGrid(fLow, fNeed, EYE_TABLE_PER_DECADE))]);
+    if (ch.stopped) return { stopped: true };
+    const warnings = ch.warnings;
+    log(`Channel sweep: ${ch.solves} exact solves from DC to ${fmtFreq(fNeed)} (interpolating, tolerance ${(100 * interpTolerance).toPrecision(3)} %).`);
+    const rows = stripSweep(ch.rows);
     eyeChannel = { key, fMax: fNeed, fLow, rows, warnings };
     return { rows, fMax: fNeed, warnings };
 }

@@ -5,7 +5,14 @@
 
 import fs from 'fs';
 import { createLine, linspace } from 'js-2d-fields';
-import { canvas, drawTriangles, writePng, writeCsv, scale } from './lib/png.mjs';
+import { plotMode } from 'js-2d-fields/render';
+
+// Columns { name: array, ... } of one length as a CSV file.
+function writeCsv(file, columns) {
+    const names = Object.keys(columns);
+    const rows = Array.from(columns[names[0]], (_, i) => names.map(k => columns[k][i]).join(','));
+    fs.writeFileSync(file, [names.join(','), ...rows].join('\n') + '\n');
+}
 
 const out = new URL('./out/modes/', import.meta.url).pathname;
 fs.mkdirSync(out, { recursive: true });
@@ -23,15 +30,9 @@ for (const m of at60.modes) {
         `loss ${m.alpha_c.toFixed(1)} + ${m.alpha_d.toFixed(1)} dB/m  ${m.status === 'continuum' ? '(substrate continuum)' : ''}`);
 }
 
-// Field of each mode: |E| at the vertices of the mesh triangles.
-for (const m of at60.modes) {
-    const field = at60.field(m.idx);
-    const d = at60.domain;
-    const c = canvas({ x0: d.x_min, x1: d.x_max, y0: d.y_min, y1: d.y_max, width: 900 });
-    const max = field.mesh.E.reduce((a, b) => Math.max(a, b), 0);
-    drawTriangles(c, field.mesh.tris, field.mesh.E, { norm: scale({ max, db: 40 }) });
-    writePng(`${out}microstrip_mode${m.idx}.png`, c);
-}
+// Field of each mode, |E| on the triangles of the mesh over the solved domain.
+// at60.field(idx) holds the numbers: { mesh: { tris, E } }.
+for (const m of at60.modes) plotMode(at60, m.idx, { range: 40 }).save(`${out}microstrip_mode${m.idx}.png`);
 
 // Dispersion: the modes tracked over frequency. A track is one mode, with null where it
 // does not propagate. Status 'continuum' marks substrate modes of the open domain,

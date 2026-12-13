@@ -8,7 +8,13 @@
 
 import fs from 'fs';
 import { createLine } from 'js-2d-fields';
-import { writeCsv } from './lib/png.mjs';
+
+// Columns { name: array, ... } of one length as a CSV file.
+function writeCsv(file, columns) {
+    const names = Object.keys(columns);
+    const rows = Array.from(columns[names[0]], (_, i) => names.map(k => columns[k][i]).join(','));
+    fs.writeFileSync(file, [names.join(','), ...rows].join('\n') + '\n');
+}
 
 const out = new URL('./out/', import.meta.url).pathname;
 fs.mkdirSync(out, { recursive: true });
@@ -32,7 +38,7 @@ for (const [name, termination] of [['matched', { type: 'r', rt: 50 }], ['open', 
     const r = await link.pulse(pulse);
 
     console.log(`${name} end (${r.t.length} samples, line model to ${(r.fTop / 1e9).toFixed(1)} GHz):`);
-    for (const m of r.metrics) console.log(`  ${m.label}: ${m.value}`);
+    for (const m of r.metrics) console.log(`  ${m.label}: ${m.text}`);
     for (const w of r.warnings) console.log(`  warning: ${w}`);
 
     // Traces: 'rx' at the receiver, 'tx' at the driver pin, 'src' the driver EMF. The

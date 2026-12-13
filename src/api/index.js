@@ -1,7 +1,8 @@
 // Entry point of the package: lines, sweeps, fields, modes and time-domain links for
 // scripts, and the solver classes underneath.
 export { createLine, sweepParameter, linspace, logspace } from './line.js';
-export { linkPreset } from './link.js';
+export { linkPreset, LINK_PRESETS } from './link.js';
+export { mapParallel } from './parallel.js';
 export { InvalidGeometryError } from './errors.js';
 export { LINE_DEFAULTS, LINE_TYPES } from './defaults.js';
 
