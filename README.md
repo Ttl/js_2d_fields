@@ -8,14 +8,12 @@ Try it online: https://hforsten.com/field_solver.html
 
 ## Features
 
-- Transmission Line Types: Microstrip, stripline, GCPW (single-ended and differential)
-- Electric Field Solving: Calculates characteristic impedance
-- Full RLGC Extraction: Resistance, inductance, capacitance, conductance per unit length
-- Loss Modeling: Conductor losses (skin effect, surface roughness) and dielectric losses
-- S-Parameter Export: Touchstone .s2p and .s4p file generation
-- Time Domain (Eye tab): step, pulse, clock and PRBS/custom bit-pattern responses with eye diagrams; voltage- and current-mode (LVDS) drivers, AC coupling, pad capacitance, receiver terminations, TX FIR (PCIe presets), CTLE and DFE; presets for LVDS, PCIe Gen1-5, LVPECL and LVCMOS
-- Visualization: 2D potential plots, E-field streamlines, frequency-dependent plots
-- Adaptive Meshing: Automatic mesh refinement for accurate field solutions
+- Any single-ended or differential line can be simulated using custom geometry functionality. Some predefined line builders are included for fast configuration of typical lines such as microstrip, GCPW, and stripline.
+- Calculates characteristic impedance (Quasi-static Z0, Zpi, Zpv, and Zvi are supported) and line losses. The current density inside the conductors is solved for accurate conductor loss for cases where skin depth is not small compared to the conductor thickness.
+- Modes supported by the transmission line can be solved vs frequency. Transmission line parameter calculation is currently limited to quasi-TEM mode or the lowest mode for non-quasi-TEM media such as rectangular waveguide.
+- Full RLGC Extraction and S-parameter export for s2p and s4p, including asymmetric lines.
+- Time Domain: step, pulse, clock and bit-pattern responses with eye diagrams. Voltage- and current-mode (LVDS) drivers, AC coupling, chip pad model, receiver terminations, TX FIR (PCIe presets), CTLE and DFE. Presets for LVDS, PCIe Gen1-5, LVPECL and LVCMOS.
+- Adaptive Meshing: Automatic mesh refinement for accurate field solutions. Certification estimates the accuracy of the solution.
 
 ## Quick Start
 
@@ -42,12 +40,8 @@ console.log(r.modes[0].Z0);
 
 ### Validity
 
-- Designed for microstrip, stripline, and coplanar waveguide structures commonly used in PCB RF and high-speed digital designs.
-- Provides good results when the transmission line supports TEM or quasi-TEM propagation, which covers most practical PCB geometries below the onset of higher-order modes.
-- Results have been checked against EM solver and actual measurement data with different geometries and transmission line types, showing close agreement with small error in typical use cases (`tests` folder).
-- Accurate from RF through microwave and high-speed digital frequencies where return currents are confined and skin effect is significant.
-- Sufficient for Most Practical Designs. Suitable for impedance control, loss estimation, and S-parameter generation in the vast majority of PCB transmission line applications.
-- Dispersion and higher-order modes are support with full-wave solver.
+- Dispersion and higher-order modes are support with full-wave solver. The results should be valid from DC to THz frequencies. Low-frequency ground plane current spreading, conductor loss when the skin depth is large, dispersion at THz frequencies are all modeled.
+- Results have been checked against EM solver and actual measurement data with different geometries and transmission line types, showing close agreement with small error in typical use cases (`tests` folder). Comparison against analytical equations is used when possible (rectangular waveguide, coaxial line, parallel plate). Quasi-static and full-wave solvers are two independent implementation with different mesh and fuzzing with random geometries was used to verify that they agree at low frequencies where quasi-static approximation holds.
 
 ## Common Tasks
 
