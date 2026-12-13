@@ -154,6 +154,15 @@ const { trace_width: W, substrate_height: H, trace_thickness: T, gnd_thickness: 
         && /stripline top/i.test(bad.join(' ')));
     check('stripline+layer: diff_stripline takes the same path',
         !!buildSolverFromParams({ ...P, tl_type: 'diff_stripline', trace_spacing: 0.2e-3 }, () => {}));
+    // A pair needs a positive spacing. Without the check it was built as a single trace.
+    for (const sp of [0, -1e-6, NaN]) {
+        const errs = [];
+        check(`diff_stripline: trace_spacing ${sp} rejected`,
+            buildSolverFromParams({ ...P, tl_type: 'diff_stripline', trace_spacing: sp }, e => errs.push(e)) === null
+            && /trace_spacing/.test(errs.join(' ')));
+    }
+    check('stripline: no spacing is a single trace',
+        buildSolverFromParams({ ...P, tl_type: 'stripline', trace_spacing: -1 }, () => {}).is_differential === false);
 }
 
 // ---------- ground connectivity (full-wave floating-ground rule) ----------

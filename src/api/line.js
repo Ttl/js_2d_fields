@@ -2,7 +2,7 @@
 //
 // A line keeps its adaptive mesh solve. The top frequency of a call sizes the mesh, so
 // calls at or below it reuse the solve and a higher one solves again.
-import { buildSolverFromParams, validateParams, DIFFERENTIAL_TYPES } from '../solver_factory.js';
+import { buildSolverFromParams, validateParams } from '../solver_factory.js';
 import { InterpolatingSweep } from '../interpolating_sweep.js';
 import { sparamsForPoint, computeSParamsDiffAuto } from '../sparameters.js';
 import { generateS2P, generateS4P } from '../snp_export.js';
@@ -85,9 +85,6 @@ export function createLine(params = {}, settings = {}) {
     const checkAbort = () => { if (shouldStop && shouldStop()) throw new DOMException('The solve was aborted.', 'AbortError'); };
 
     const make = (freq) => {
-        // The solver classes read a pair without a positive spacing as a single line.
-        if (DIFFERENTIAL_TYPES.has(p.tl_type) && !(p.trace_spacing > 0))
-            throw new InvalidGeometryError(`trace_spacing must be positive (> 0), got ${p.trace_spacing}`);
         let err = null;
         const solver = buildSolverFromParams({ ...p, freq }, (m) => { err = m; });
         if (!solver) throw new InvalidGeometryError((err || 'Invalid line parameters.').replace(/^ERROR: /, ''));

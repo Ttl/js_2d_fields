@@ -196,7 +196,9 @@ class MicrostripSolver extends FieldSolver2D {
         if (options.gnd_thickness !== undefined) checkPositive(options.gnd_thickness, 'gnd_thickness');
         if (options.epsilon_r_top !== undefined) checkPositive(options.epsilon_r_top, 'epsilon_r_top');
         if (options.sigma_cond !== undefined) checkPositive(options.sigma_cond, 'sigma_cond');
-        if (options.trace_spacing !== undefined && options.trace_spacing !== null && options.trace_spacing > 0) {
+        // No spacing (undefined or null) is a single trace. A spacing that is given
+        // makes a pair and has to be positive.
+        if (options.trace_spacing !== undefined && options.trace_spacing !== null) {
             checkPositive(options.trace_spacing, 'trace_spacing');
         }
 
